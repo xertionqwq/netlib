@@ -94,10 +94,13 @@
 | 本端 shutdown | 停止接受新发送，已有输出排空后关闭写端，继续读取对端数据 |
 | 对端 EOF | 取消读事件并拒绝新发送，排空已有输出后关闭写端并通知关闭 |
 | forceClose / 致命读写错误 | 不等待输出排空，进入关闭流程 |
+| forceCloseWithDelay | 正延迟保留当前状态，到期后按 forceClose 处理 |
 
 - shutdown 用 CAS 将 Connected 转为 Disconnecting，避免覆盖 Disconnected；跨线程任务持有连接，执行时重新检查状态。shutdownInLoop 在输出为空且无写事件时最多请求一次 shutdownWrite；本端先 shutdown 后再收到 EOF 也不会重复请求。
 - EOF 后停止重复读取；输出排空时先请求 FIN，再调用 handleClose，即使外部仍持有连接也能观察到 FIN。正常关闭仅保证已有输出缓冲排空，超时与强制中止边界见 progress。
 - forceClose 支持 Connected 和 Disconnecting，即使在所属线程也排队，避免同步移除本批其他活跃 Channel；过期任务与重复关闭被忽略。
+- `forceCloseWithDelay(double seconds)` 支持 Connected 和 Disconnecting，其他状态直接返回。非正延迟直接调用 `forceClose()`。正延迟按秒调度，连接在到期前仍可按原状态发送或执行 `shutdown()`。
+- 定时回调只保存连接的弱引用，到期时若连接仍存活则调用 `forceClose()` 排队关闭。提前断开后，回调到期时跳过关闭。本接口支持跨线程调用，调用期间需保证连接和所属 EventLoop 存活。
 - handleClose 禁用并移除 Channel、设置 Disconnected，再通知下线和关闭。写完成回调仍在队列中，可能晚于这两个同步通知。
 - connectDestroyed 在所属线程执行，允许取消未建立连接或重复清理；主动销毁已建立连接发出一次下线通知，不额外调用关闭回调。当前 Poller 允许重复 remove，保留两个清理入口的移除行为。
 - connectDestroyed 全程持有连接，Channel tie 保护事件分发，任务强引用保护排队执行；最后一个连接引用释放时才关闭 fd。逻辑关闭不等于立即释放 fd，外部引用也不能延长所属工作 loop 的有效期。

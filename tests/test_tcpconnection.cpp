@@ -1,11 +1,13 @@
 #include "netlib/tcpConnection.h"
 #include "netlib/tcpConnection.h"
+#include "netlib/timer.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <poll.h>
 #include <string>
@@ -18,6 +20,7 @@ using namespace netlib;
 TcpConnectionPtr makeTcpConnectionInOtherTranslationUnit(EventLoop* loop, int fd);
 void shutdownTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
 void forceCloseTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
+void forceCloseWithDelayInOtherTranslationUnit(const TcpConnectionPtr& conn, double seconds);
 
 namespace {
 const char* currentTest = "setup";
@@ -691,6 +694,125 @@ void test_force_close_discards_pending_output() {
     }
 }
 
+void test_force_close_with_delay_allows_graceful_shutdown() {
+    Fixture f;
+    constexpr double delay = 0.05;
+    int closed = 0, completed = 0;
+    f.conn->setWriteCompleteCallback([&](const TcpConnectionPtr&) { ++completed; });
+    f.conn->connectEstablished();
+    const Timestamp deadline = addTime(Timestamp::now(), delay);
+    f.conn->setCloseCallback([&](const TcpConnectionPtr&) {
+        check(!(Timestamp::now() < deadline), "delayed force close ran before its deadline");
+        ++closed;
+        f.loop.quit();
+    });
+    forceCloseWithDelayInOtherTranslationUnit(f.conn, delay);
+    check(f.conn->connected() && closed == 0, "scheduling changed connection state");
+
+    Buffer pending;
+    pending.append("pending", 7);
+    io.blockSends = true;
+    f.conn->send(&pending);
+    check(pending.readableBytes() == 0, "delayed force close blocked send");
+    f.conn->shutdown();
+    check(!f.conn->connected() && !f.conn->disconnected() && io.shutdowns == 0,
+          "shutdown did not enter Disconnecting with buffered output");
+
+    f.loop.runAfter(2.0, [] { check(false, "delayed force close did not abort the drain"); });
+    f.loop.loop();
+    check(f.conn->disconnected() && closed == 1 && completed == 0 && io.shutdowns == 0,
+          "delayed force close drained output or did not close exactly once");
+    f.conn.reset();
+    check(receiveUntilEof(f.pair.peer(), 0).empty(), "peer received discarded output");
+}
+
+void test_force_close_with_delay_after_peer_eof() {
+    for (bool retainConnection : {false, true}) {
+        Fixture f;
+        int closed = 0;
+        const std::weak_ptr<TcpConnection> weak = f.conn;
+        f.conn->setCloseCallback([&](const TcpConnectionPtr& c) {
+            check(c->disconnected() && io.eofs == 1 && io.shutdowns == 1,
+                  "peer EOF did not close the connection normally");
+            ++closed;
+            if (!retainConnection)
+                f.conn.reset();
+        });
+        f.conn->connectEstablished();
+        if (!retainConnection)
+            f.conn->forceCloseWithDelay(5.0);
+        f.conn->forceCloseWithDelay(0.03);
+        check(::shutdown(f.pair.peer(), SHUT_WR) == 0, "peer half-close failed");
+        f.loop.runAfter(0.05, [&] { f.loop.quit(); });
+        f.loop.loop();
+        check(closed == 1, "short delayed force close missed EOF or duplicated close notification");
+        if (retainConnection) {
+            check(f.conn->disconnected() && !fdClosed(f.fd), "retained reference lost socket ownership");
+        } else {
+            // 待办批次的临时强引用已释放，长定时器仍由 EventLoop 持有。
+            check(weak.expired() && fdClosed(f.fd), "delayed force close retained the connection or fd");
+        }
+    }
+}
+
+void test_force_close_with_delay_boundaries() {
+    for (double seconds : {0.0, -0.03}) {
+        Fixture f;
+        int closed = 0;
+        f.conn->setCloseCallback([&](const TcpConnectionPtr&) { ++closed; });
+        f.conn->connectEstablished();
+        const auto timersBefore = Timer::numCreated();
+        f.conn->forceCloseWithDelay(seconds);
+        check(Timer::numCreated() == timersBefore && closed == 0 &&
+              !f.conn->connected() && !f.conn->disconnected(),
+              "nonpositive delay did not queue an immediate force close");
+        f.runPending();
+        check(f.conn->disconnected() && closed == 1, "nonpositive delay did not close in pending tasks");
+    }
+
+    Fixture f;
+    const auto timersBefore = Timer::numCreated();
+    for (double seconds : {0.05, 0.0, -0.03})
+        f.conn->forceCloseWithDelay(seconds);
+    check(!f.conn->connected() && !f.conn->disconnected(), "delayed force close changed Connecting state");
+    f.conn->connectDestroyed();
+    for (double seconds : {0.05, 0.0, -0.03})
+        f.conn->forceCloseWithDelay(seconds);
+    check(f.conn->disconnected() && Timer::numCreated() == timersBefore,
+          "delayed force close changed Disconnected state or scheduled a timer in an inactive state");
+}
+
+void test_cross_thread_force_close_with_delay() {
+    Fixture f;
+    constexpr double delay = 0.03;
+    Timestamp deadline;
+    int closed = 0;
+    f.conn->setCloseCallback([&](const TcpConnectionPtr&) {
+        check(f.loop.isInLoopTread(), "cross-thread delayed close ran outside the owning loop");
+        check(!(Timestamp::now() < deadline), "cross-thread delayed close ran before its deadline");
+        ++closed;
+        f.loop.quit();
+    });
+    f.conn->connectEstablished();
+    f.conn->shutdown(); // 从 Disconnecting 状态注册延迟关闭。
+    f.loop.setPollTimeoutMs(-1);
+    f.loop.runAfter(2.0, [] { check(false, "cross-thread delayed close did not wake the loop"); });
+
+    std::promise<void> loopRunning;
+    auto ready = loopRunning.get_future();
+    std::thread closer([&, conn = f.conn] {
+        ready.wait();
+        conn->forceCloseWithDelay(delay);
+    });
+    f.loop.queueInLoop([&] {
+        deadline = addTime(Timestamp::now(), delay);
+        loopRunning.set_value();
+    });
+    f.loop.loop();
+    closer.join();
+    check(f.conn->disconnected() && closed == 1, "cross-thread delayed close did not close exactly once");
+}
+
 void test_callbacks_release_last_owner() {
     for (bool fromReadEvent : {false, true}) {
         Fixture f;
@@ -777,6 +899,10 @@ int main() {
         {"peer_eof_abort_pending_output", test_peer_eof_abort_pending_output},
         {"queued_send_and_stale_shutdown", test_queued_send_and_stale_shutdown},
         {"force_close_discards_pending_output", test_force_close_discards_pending_output},
+        {"force_close_with_delay_allows_graceful_shutdown", test_force_close_with_delay_allows_graceful_shutdown},
+        {"force_close_with_delay_after_peer_eof", test_force_close_with_delay_after_peer_eof},
+        {"force_close_with_delay_boundaries", test_force_close_with_delay_boundaries},
+        {"cross_thread_force_close_with_delay", test_cross_thread_force_close_with_delay},
         {"callbacks_release_last_owner", test_callbacks_release_last_owner},
         {"concurrent_close_keeps_terminal_state", test_concurrent_close_keeps_terminal_state},
     };

@@ -14,3 +14,7 @@ void shutdownTcpConnectionInOtherTranslationUnit(const netlib::TcpConnectionPtr&
 void forceCloseTcpConnectionInOtherTranslationUnit(const netlib::TcpConnectionPtr& conn) {
     conn->forceClose();
 }
+
+void forceCloseWithDelayInOtherTranslationUnit(const netlib::TcpConnectionPtr& conn, double seconds) {
+    conn->forceCloseWithDelay(seconds);
+}

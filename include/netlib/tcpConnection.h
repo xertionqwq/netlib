@@ -87,6 +87,8 @@ public:
     void shutdown();
     // 排队终止连接，不等待输出缓冲；fd 在 Socket 析构时释放。
     void forceClose();
+    // 到期后排队强制关闭，注册时保留当前连接状态。
+    void forceCloseWithDelay(double seconds);
 
 private:
     void shutdownInLoop();
@@ -447,6 +449,22 @@ inline void TcpConnection::forceClose() {
         // 即使在 loop 线程中也排队，避免移除本批尚未分发的其他活跃 Channel。
         loop_->queueInLoop([connPtr] { connPtr->forceCloseInLoop(); });
     }
+}
+
+inline void TcpConnection::forceCloseWithDelay(double seconds) {
+    const StateE state = state_.load();
+    if (state != StateE::kConnected && state != StateE::kDisconnecting)
+        return;
+    if (seconds <= 0.0) {
+        forceClose();
+        return;
+    }
+
+    const std::weak_ptr<TcpConnection> weakSelf = shared_from_this();
+    loop_->runAfter(seconds, [weakSelf] {
+        if (auto conn = weakSelf.lock())
+            conn->forceClose();
+    });
 }
 
 inline void TcpConnection::forceCloseInLoop() {
