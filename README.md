@@ -2,11 +2,12 @@
 
 netlib 是一个面向 Linux 的 C++17 header-only 网络库，通过对照 muduo 学习并实现 Reactor 网络编程。项目使用 C++ 标准库与 Linux/POSIX 接口，无第三方库依赖。
 
-当前已形成 TCP 服务端的最小实现，并提供持续回声示例、自动回归脚本及 CMake 安装导出。Fiber、Scheduler 和 Timer 仍为学习原型，尚未与 Reactor 整合；模块状态与后续路线见 [项目进度](doc/progress.md)。
+当前已形成 TCP 服务端的最小实现，并提供持续回声示例、自动回归脚本及 CMake 安装导出。定时器已接入 EventLoop。Fiber 和 Scheduler 仍为学习原型，模块状态与后续路线见 [项目进度](doc/progress.md)。
 
 ## 当前能力
 
 - **事件循环**：基于 epoll 的 LT 事件通知，由 Channel 分发回调；通过任务队列与 eventfd 支持跨线程提交任务。
+- **定时任务**：EventLoop 通过 timerfd 调度单次和重复任务，支持绝对时间、延迟执行及通过 TimerId 取消。回调在所属 loop 线程执行。
 - **线程模型**：每个线程一个 EventLoop，主循环接收连接，工作循环按轮询分配连接；零工作线程时由主循环处理 I/O。
 - **TCP 与缓冲**：IPv4 非阻塞 socket、连接生命周期管理、Buffer 读写缓冲、跨线程发送、半关闭及对端 EOF 后排空已有输出。
 - **基础设施**：同步流式日志、日志级别过滤、时间戳与项目断言；CMake target 传递 C++17 和线程依赖。
@@ -28,7 +29,10 @@ netlib/
 │   ├── buffer.h                  # 输入/输出缓冲与 fd 读写
 │   ├── socket.h                  # socket 资源与系统调用封装
 │   ├── inetAddress.h             # IPv4 地址封装
-│   ├── eventloop.h               # 事件循环、任务队列与跨线程唤醒
+│   ├── eventloop.h               # 事件循环、跨线程投递与定时接口
+│   ├── timer.h                   # 定时回调、到期点与重复间隔
+│   ├── timerId.h                 # 用于取消定时任务的标识
+│   ├── timerQueue.h              # 基于 timerfd 的定时队列
 │   ├── channel.h                 # fd 事件关注与回调分发
 │   ├── poller.h                  # I/O 多路复用抽象接口
 │   ├── epollpoller.h             # epoll 后端
@@ -41,8 +45,7 @@ netlib/
 │   ├── timestamp.h               # 时间戳与时间格式化
 │   ├── noncopyable.h             # 禁止拷贝的辅助基类
 │   ├── fiber.h                   # 协程学习原型
-│   ├── scheduler.h               # 协程调度学习原型
-│   └── timer.h                   # 定时器学习原型，尚未接入 Reactor
+│   └── scheduler.h               # 协程调度学习原型
 ├── examples/
 │   ├── echo_server.cpp           # 回声服务器入口
 │   └── echo_server.h             # 示例配置、回声回调与信号停止
@@ -97,6 +100,29 @@ nc 127.0.0.1 12300
 - `--help`：查看帮助。
 
 示例入口见 [echo_server.cpp](examples/echo_server.cpp)，回声回调与信号停止支持见 [echo_server.h](examples/echo_server.h)。示例在入口设置 WARN 日志级别，日志写入 stderr，READY/STOPPED 写入 stdout。
+
+## 调度定时任务
+
+`runAt()` 接收绝对 `Timestamp`，`runAfter()` 和 `runEvery()` 接收以秒为单位的 `double`。下面的独立程序在所属 loop 中运行重复任务，随后取消任务并退出。
+
+```cpp
+#include <cstdio>
+#include "netlib/eventloop.h"
+
+int main() {
+    netlib::EventLoop loop;
+    const auto tick = loop.runEvery(0.5, [] { std::puts("tick"); });
+
+    loop.runAfter(2.25, [&loop, tick] {
+        loop.cancel(tick);
+        loop.quit();
+    });
+
+    loop.loop();
+}
+```
+
+已有运行中的 EventLoop 时，可以直接向它提交任务。需要取消时保存返回的 `TimerId`，交回同一个 loop。EventLoop 管理内部队列，调用方负责保证回调捕获对象的有效期。线程与取消约定见 [设计文档](doc/design.md)。
 
 ## 安装与接入
 

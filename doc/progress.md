@@ -6,7 +6,7 @@
 
 项目为 C++17、Linux、header-only 网络库，无第三方库依赖。当前沿 muduo 路线完善 Reactor；线程、连接与服务端已形成最小实现，回声示例、CMake 安装和自动回归入口已接通。
 
-muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文档已按职责整理；跨端与回环压测阶段已完成：3 Mbps 时公网 5 B ping-pong 平台约 6.2k QPS，50 Mbps 时约 29k；本机回环约 70k–105k QPS，客户端与服务端共享 2 vCPU。已记录当前环境下的吞吐，尚未测得独立服务端极限，公网小包平台的具体限制位置仍待验证。[README 初稿](../README.md) 已补齐项目介绍、快速运行与文档导航，待审阅。协程仍为学习原型，后续单独讨论工程化与整合。
+muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文档已按职责整理；跨端与回环压测阶段已完成：3 Mbps 时公网 5 B ping-pong 平台约 6.2k QPS，50 Mbps 时约 29k；本机回环约 70k–105k QPS，客户端与服务端共享 2 vCPU。已记录当前环境下的吞吐，尚未测得独立服务端极限，公网小包平台的具体限制位置仍待验证。[README](../README.md) 已补齐项目介绍、快速运行、文档导航与定时任务示例。协程仍为学习原型，后续单独讨论工程化与整合。
 
 定时器采用 muduo 的 Timer / TimerId / TimerQueue 路线。EventLoop 持有 TimerQueue 并通过 Channel 接收计时事件，提供 runAt、runAfter、runEvery 和 cancel。旧 TimerManager 原型的学习过程保留在学习笔记中。
 
@@ -38,7 +38,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 
 ## 下一步
 
-1. 审阅 README 初稿，确认项目介绍、快速运行与接入说明。
+1. 逐项讨论 Reactor 的输出排空超时与 Acceptor 的 EMFILE 恢复。
 2. 压测阶段结束；如需继续测服务端公网能力，改用云上同地域客户端，并按 [压测计划与结果](benchmark-plan.md) 收尾临时安全组规则。
 3. 根据实际使用讨论 Reactor 停止等收尾需求。
 4. 后续再回顾协程原型，确定与网络层的整合方向。
