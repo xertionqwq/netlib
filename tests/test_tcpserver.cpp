@@ -11,6 +11,7 @@
 #include <new>
 #include <poll.h>
 #include <set>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
@@ -20,6 +21,9 @@ using namespace std::chrono_literals;
 
 std::unique_ptr<TcpServer> makeServerInOtherTranslationUnit(EventLoop*, TcpServer::Option);
 void startServerInOtherTranslationUnit(TcpServer&);
+void stopServerInOtherTranslationUnit(TcpServer&, TcpServer::StopCallback);
+void stopServerInOtherTranslationUnit(TcpServer&, double seconds, TcpServer::StopCallback);
+void setConnectionStopCallbackInOtherTranslationUnit(TcpServer&, TcpServer::ConnectionStopCallback);
 
 namespace {
 const char* currentTest = "setup";
@@ -27,8 +31,9 @@ thread_local int failAllocationAfter = -1;
 std::atomic_int listenerFd{-1}, acceptedFd{-1}, acceptFault{0}, addressFaultFd{-1}, addFaultFd{-1};
 std::atomic_bool throwCallbackCopy{false};
 std::atomic_int watchedCloseFd{-1}, watchedCloses{0};
-EventLoop* acceptLoop = nullptr;
-bool quitAfterAccept = false;
+EventLoop::Functor afterAccept;
+int acceptedSendBuffer = 0;
+thread_local int prioritizeStopFd = -1;
 std::promise<void>* listenerClosed = nullptr;
 
 void check(bool value, const char* message) {
@@ -61,6 +66,7 @@ extern "C" int __real_socket(int, int, int);
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __real_getsockname(int, sockaddr*, socklen_t*);
 extern "C" int __real_epoll_ctl(int, int, int, epoll_event*);
+extern "C" int __real_epoll_wait(int, epoll_event*, int, int);
 extern "C" int __real_close(int);
 
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
@@ -72,6 +78,9 @@ extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int 
     const int result = __real_accept4(fd, address, length, flags);
     if (result >= 0) {
         acceptedFd.store(result);
+        if (acceptedSendBuffer > 0)
+            check(::setsockopt(result, SOL_SOCKET, SO_SNDBUF, &acceptedSendBuffer, sizeof acceptedSendBuffer) == 0,
+                  "could not limit the accepted socket send buffer");
         const int fault = acceptFault.exchange(0);
         if (fault == 1)
             failAllocationAfter = 0;
@@ -81,10 +90,8 @@ extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int 
             throwCallbackCopy.store(true);
         else if (fault == 4)
             addFaultFd.store(result);
-        if (quitAfterAccept) {
-            quitAfterAccept = false;
-            acceptLoop->queueInLoop([] { acceptLoop->quit(); });
-        }
+        if (afterAccept)
+            loopPtr->queueInLoop(std::exchange(afterAccept, {}));
     }
     return result;
 }
@@ -103,6 +110,24 @@ extern "C" int __wrap_epoll_ctl(int epfd, int operation, int fd, epoll_event* ev
         return -1;
     }
     return __real_epoll_ctl(epfd, operation, fd, event);
+}
+extern "C" int __wrap_epoll_wait(int epfd, epoll_event* events, int capacity, int timeout) {
+    const int count = __real_epoll_wait(epfd, events, capacity, timeout);
+    if (prioritizeStopFd >= 0 && count > 0) {
+        int stopIndex = -1;
+        bool listenerReady = false;
+        for (int i = 0; i < count; ++i) {
+            const int fd = static_cast<Channel*>(events[i].data.ptr)->fd();
+            if (fd == prioritizeStopFd)
+                stopIndex = i;
+            if (fd == listenerFd.load())
+                listenerReady = true;
+        }
+        check(stopIndex >= 0 && listenerReady, "stop and listener Channel were not in the same batch");
+        std::swap(events[0], events[stopIndex]);
+        prioritizeStopFd = -1;
+    }
+    return count;
 }
 extern "C" int __wrap_close(int fd) {
     if (fd >= 0 && fd == watchedCloseFd.load())
@@ -241,6 +266,7 @@ void test_configuration_and_startup() {
         expectLogicError([&] { server->setThreadNum(1); });
         expectLogicError([&] { server->setMessageCallback({}); });
         expectLogicError([&] { server->setWriteDrainTimeout(0.05); });
+        expectLogicError([&] { server->setConnectionStopCallback({}); });
         server.reset();
         check(closed(listener), "server destruction retained listening fd");
     }
@@ -381,6 +407,332 @@ void test_optional_callbacks_and_discarded_messages() {
     check(closed(listener), "default callbacks retained the listener");
 }
 
+void test_stop_drains_pending_output() {
+    for (int workers : {0, 2}) {
+        EventLoop loop(-1);
+        auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+        const int listener = listenerFd.load();
+        const auto address = Socket::getLocalAddr(listener);
+        constexpr int clients = 2;
+        const std::string payload(512 * 1024, 's');
+        std::atomic_int up{0}, down{0}, written{0}, stopped{0};
+        std::promise<void> established, listenerGone;
+        auto establishedFuture = established.get_future();
+        auto listenerFuture = listenerGone.get_future();
+        server->setThreadNum(workers);
+        if (workers != 0)
+            setConnectionStopCallbackInOtherTranslationUnit(*server, {});
+        server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+            if (conn->connected()) {
+                conn->send(payload);
+                if (++up == clients)
+                    established.set_value();
+            } else {
+                ++down;
+            }
+        });
+        server->setWriteCompleteCallback([&](const TcpConnectionPtr&) { ++written; });
+        server->start();
+        acceptedSendBuffer = 4096;
+        std::vector<std::unique_ptr<Socket>> peers;
+        for (int i = 0; i < clients; ++i)
+            peers.push_back(connectClient(listener));
+        listenerClosed = &listenerGone;
+        std::thread peer([&] {
+            check(establishedFuture.wait_for(3s) == std::future_status::ready, "clients were not established");
+            check(written == 0, "test sockets already drained before stop");
+            stopServerInOtherTranslationUnit(*server, [&] {
+                check(loop.isInLoopTread() && down == clients && written == clients && ++stopped == 1,
+                      "stop completed before connections finished or notified twice");
+                expectLogicError([&] { server->listenAddress(); });
+                loop.quit();
+            });
+            check(listenerFuture.wait_for(3s) == std::future_status::ready, "stop did not close listener promptly");
+            auto rejected = Socket::adopt(__real_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+            const int status = ::connect(rejected->fd(), reinterpret_cast<const sockaddr*>(&address), sizeof address);
+            check(status == -1 && errno == ECONNREFUSED, "listener still admitted new connections");
+            for (const auto& socket : peers) {
+                check(receive(socket->fd(), payload.size()) == payload, "graceful stop truncated output");
+                expectEof(socket->fd());
+            }
+            check(stopped == 0, "stop completed before peer EOF");
+            for (const auto& socket : peers)
+                check(::shutdown(socket->fd(), SHUT_WR) == 0, "peer half-close failed");
+        });
+        loop.runAfter(5.0, [] { check(false, "graceful stop timed out"); });
+        loop.loop();
+        peer.join();
+        acceptedSendBuffer = 0;
+        server.reset();
+        check(stopped == 1 && down == clients, "graceful stop did not finish exactly once");
+    }
+}
+
+void test_connection_stop_callback_finishes_protocol() {
+    for (int workers : {0, 2}) {
+        EventLoop loop(-1);
+        auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+        server->setThreadNum(workers);
+        const std::string request = "request\n", response = "final response\n";
+        std::promise<void> notified;
+        auto notice = notified.get_future();
+        std::atomic_int down{0};
+        bool stopRequested = false, protocolStopping = false, finished = false;
+        setConnectionStopCallbackInOtherTranslationUnit(*server, [&](const TcpConnectionPtr& conn) {
+            check(conn->getLoop()->isInLoopTread() && conn->connected() && !protocolStopping,
+                  "protocol stop callback ran outside its I/O loop or ran twice");
+            protocolStopping = true;
+            notified.set_value();
+        });
+        server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+            if (conn->disconnected())
+                ++down;
+        });
+        server->setMessageCallback([&](const TcpConnectionPtr& conn, Buffer* buffer, Timestamp) {
+            if (!stopRequested) {
+                check((conn->getLoop() == &loop) == (workers == 0), "message used the wrong loop");
+                stopRequested = true;
+                server->stop([&] {
+                    check(loop.isInLoopTread() && down == 1, "protocol stop finished before disconnect");
+                    finished = true;
+                    loop.quit();
+                });
+            }
+            if (buffer->readableBytes() < request.size())
+                return;
+            check(protocolStopping && buffer->retrieveAllAsString() == request, "lost the final protocol request");
+            conn->send(response);
+            conn->shutdown();
+        });
+        server->start();
+        auto client = connectClient(listenerFd.load());
+        std::thread peer([&] {
+            sendAll(client->fd(), "req");
+            check(notice.wait_for(3s) == std::future_status::ready, "protocol stop notification was lost");
+            sendAll(client->fd(), "uest\n");
+            check(receive(client->fd(), response.size()) == response, "lost final protocol response");
+            expectEof(client->fd());
+            check(::shutdown(client->fd(), SHUT_WR) == 0, "peer half-close failed");
+        });
+        loop.runAfter(5.0, [] { check(false, "protocol stop timed out"); });
+        loop.loop();
+        peer.join();
+        server.reset();
+        check(finished, "protocol stop completion was lost");
+    }
+}
+
+void test_stop_orders_queued_establishment() {
+    EventLoop loop(-1);
+    auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+    const int listener = listenerFd.load();
+    server->setThreadNum(2);
+    std::promise<void> release;
+    auto releaseFuture = release.get_future().share();
+    std::atomic_int up{0}, notices{0}, down{0};
+    int finished = 0;
+    server->setThreadInitCallback([&](EventLoop* ioLoop) {
+        // 初始化时先排入挡板，使在途连接的建立任务只能在放行后执行。
+        ioLoop->queueInLoop([&] { releaseFuture.wait(); });
+    });
+    server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+        if (conn->connected())
+            ++up;
+        else
+            ++down;
+    });
+    server->setConnectionStopCallback([&](const TcpConnectionPtr& conn) {
+        check(conn->getLoop()->isInLoopTread() && conn->connected() && up == 1,
+              "stop notification ran before queued establishment");
+        ++notices;
+        conn->shutdown();
+    });
+    server->start();
+    auto client = connectClient(listener);
+    afterAccept = [&] {
+        check(up == 0, "establishment was not held in the worker queue");
+        server->stop([&] {
+            check(up == 1 && notices == 1 && down == 1, "stop missed an in-flight connection");
+            ++finished;
+            loop.quit();
+        });
+        loop.queueInLoop([&] {
+            check(closed(listener) && up == 0, "listener was not stopped before releasing queued establishment");
+            release.set_value();
+        });
+    };
+    std::thread peer([&] {
+        expectEof(client->fd());
+        check(::shutdown(client->fd(), SHUT_WR) == 0, "peer half-close failed");
+    });
+    loop.runAfter(5.0, [] { check(false, "in-flight stop timed out"); });
+    loop.loop();
+    peer.join();
+    server.reset();
+    check(finished == 1, "in-flight stop completion was lost");
+}
+
+void test_stop_deadline_and_immediate_close() {
+    for (int workers : {0, 2}) {
+        for (double timeout : {0.0, 0.05}) {
+            EventLoop loop(-1);
+            auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+            const int listener = listenerFd.load();
+            server->setThreadNum(workers);
+            std::atomic_int notices{0}, down{0};
+            int finished = 0;
+            server->setConnectionStopCallback([&](const TcpConnectionPtr& conn) {
+                check(conn->getLoop()->isInLoopTread(), "deadline notification ran outside I/O loop");
+                ++notices; // 模拟迟迟不结束的协议请求。
+            });
+            server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+                if (conn->connected()) {
+                    const Timestamp earliest = addTime(Timestamp::now(), timeout);
+                    stopServerInOtherTranslationUnit(*server, timeout, [&, earliest] {
+                        check(loop.isInLoopTread() && closed(listener) && down == 1 &&
+                              !(Timestamp::now() < earliest), "deadline stop completed prematurely");
+                        check(notices == (timeout > 0.0 ? 1 : 0), "immediate stop did not skip graceful notification");
+                        ++finished;
+                        loop.quit();
+                    });
+                    server->stop(0.0, [] { check(false, "duplicate stop replaced first callback"); });
+                } else {
+                    ++down;
+                }
+            });
+            server->start();
+            auto client = connectClient(listener);
+            loop.runAfter(3.0, [] { check(false, "deadline stop did not close the stalled connection"); });
+            loop.loop();
+            server.reset();
+            expectEof(client->fd());
+            check(finished == 1, "deadline stop completion was lost");
+        }
+    }
+}
+
+void test_stop_from_same_batch_as_listener() {
+    EventLoop loop(-1);
+    auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+    const int listener = listenerFd.load();
+    int connected = 0, finished = 0;
+    server->setConnectionCallback([&](const TcpConnectionPtr&) { ++connected; });
+    server->start();
+    Socket signal(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    Channel signalChannel(&loop, signal.fd());
+    signalChannel.setReadCallback([&](Timestamp) {
+        uint64_t count = 0;
+        check(::read(signal.fd(), &count, sizeof count) == sizeof count && count == 1, "eventfd read failed");
+        server->stop([&] {
+            check(prioritizeStopFd == -1 && acceptedFd >= 0 && closed(acceptedFd) && connected == 0,
+                  "same-batch residual accept was not discarded");
+            expectLogicError([&] { server->listenAddress(); });
+            ++finished;
+            loop.quit();
+        });
+        check(!closed(listener) && finished == 0, "stop removed the listener inside Channel dispatch");
+    });
+    signalChannel.enableReading();
+    acceptedFd.store(-1);
+    auto client = connectClient(listener);
+    waitFor(listener, POLLIN);
+    const uint64_t one = 1;
+    check(::write(signal.fd(), &one, sizeof one) == sizeof one, "eventfd write failed");
+    prioritizeStopFd = signal.fd();
+    loop.runAfter(3.0, [] { check(false, "same-batch stop timed out"); });
+    loop.loop();
+    signalChannel.disableAll();
+    signalChannel.remove();
+    expectEof(client->fd());
+    check(finished == 1, "same-batch stop did not complete");
+}
+
+void test_stop_before_start() {
+    EventLoop loop(-1);
+    auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+    const int listener = listenerFd.load();
+    auto rejectNegative = [&] {
+        bool rejected = false;
+        try { server->stop(-0.05); } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "negative stop delay did not throw invalid_argument");
+    };
+    rejectNegative();
+    server->setConnectionStopCallback({});
+    int finished = 0;
+    server->stop([&] {
+        check(loop.isInLoopTread() && closed(listener), "unstarted stop did not close the bound socket");
+        expectLogicError([&] { server->listenAddress(); });
+        ++finished;
+        loop.quit();
+    });
+    rejectNegative();
+    expectLogicError([&] { server->start(); });
+    expectLogicError([&] { server->setConnectionStopCallback({}); });
+    expectLogicError([&] { server->setThreadNum(1); });
+    server->stop([] { check(false, "duplicate stop callback ran"); });
+    check(finished == 0 && server->listenAddress().port() != 0, "unstarted stop ran synchronously");
+    loop.runAfter(3.0, [] { check(false, "unstarted stop did not complete"); });
+    loop.loop();
+    check(finished == 1, "unstarted stop completion was lost");
+}
+
+void test_destroy_during_stop_deadline() {
+    for (bool sameBatch : {false, true}) {
+        EventLoop loop(-1);
+        auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+        const int listener = listenerFd.load();
+        std::atomic_int down{0};
+        server->setThreadNum(sameBatch ? 2 : 0);
+        server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+            if (conn->disconnected()) {
+                ++down;
+                return;
+            }
+            loop.queueInLoop([&] {
+                server->stop(0.05, [] { check(false, "stop notified after destruction"); });
+                loop.queueInLoop([&] {
+                    check(closed(listener) && down == 0, "server was not waiting on a live connection");
+                    loop.runAfter(0.075, [&] { loop.quit(); });
+                    if (sameBatch) {
+                        // 监听已摘除，存量连接归工作 loop。让析构排在同批死线回调之前。
+                        loop.runAt(Timestamp(1), [&] { server.reset(); });
+                        std::this_thread::sleep_for(60ms);
+                    } else {
+                        server.reset();
+                    }
+                });
+            });
+        });
+        server->start();
+        auto client = connectClient(listener);
+        loop.runAfter(3.0, [] { check(false, "stop teardown timed out"); });
+        loop.loop();
+        expectEof(client->fd());
+        check(!server && down == 1 && closed(acceptedFd), "destroy during stop leaked a connection");
+    }
+}
+
+void test_stop_tasks_after_destruction() {
+    for (bool stopDispatched : {false, true}) {
+        EventLoop loop(-1);
+        auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+        const int listener = listenerFd.load();
+        server->stop([] { check(false, "queued stop callback outlived Server"); });
+        if (stopDispatched) {
+            loop.queueInLoop([&] {
+                check(closed(listener), "stop did not dispatch before destruction");
+                server.reset();
+                loop.queueInLoop([&] { loop.quit(); });
+            });
+        } else {
+            server.reset();
+            loop.queueInLoop([&] { loop.quit(); });
+        }
+        loop.loop();
+        check(!server && closed(listener), "queued stop retained the listener");
+    }
+}
+
 void test_active_connections_on_destruction() {
     for (int workers : {0, 2}) {
         EventLoop loop;
@@ -469,8 +821,7 @@ void test_destruction_waits_for_queued_establishment() {
     server->start();
     check(enteredFuture.wait_for(3s) == std::future_status::ready, "worker blocker did not start");
     auto client = connectClient(listener);
-    acceptLoop = &loop;
-    quitAfterAccept = true;
+    afterAccept = [&] { loop.quit(); };
     loop.loop(); // conn 已入表，但所属工作 loop 尚未执行建立任务。
     listenerClosed = &listenerGone;
     std::thread unblock([&] {
@@ -481,7 +832,6 @@ void test_destruction_waits_for_queued_establishment() {
     unblock.join();
     expectEof(client->fd());
     check(notifications == 0 && closed(listener), "cancelled establishment notified or leaked listener");
-    acceptLoop = nullptr;
 }
 
 struct ThrowingCopy {
@@ -592,6 +942,14 @@ int main() {
         {"echo_and_round_robin", test_echo_and_round_robin},
         {"write_drain_timeout_on_accepted_connections", test_write_drain_timeout_on_accepted_connections},
         {"optional_callbacks_and_discarded_messages", test_optional_callbacks_and_discarded_messages},
+        {"stop_drains_pending_output", test_stop_drains_pending_output},
+        {"connection_stop_callback_finishes_protocol", test_connection_stop_callback_finishes_protocol},
+        {"stop_orders_queued_establishment", test_stop_orders_queued_establishment},
+        {"stop_deadline_and_immediate_close", test_stop_deadline_and_immediate_close},
+        {"stop_from_same_batch_as_listener", test_stop_from_same_batch_as_listener},
+        {"stop_before_start", test_stop_before_start},
+        {"destroy_during_stop_deadline", test_destroy_during_stop_deadline},
+        {"stop_tasks_after_destruction", test_stop_tasks_after_destruction},
         {"active_connections_on_destruction", test_active_connections_on_destruction},
         {"late_close_notification", test_late_close_notification_after_server_destruction},
         {"queued_establishment_on_destruction", test_destruction_waits_for_queued_establishment},

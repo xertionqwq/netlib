@@ -11,6 +11,7 @@ netlib 是一个面向 Linux 的 C++17 header-only 网络库，通过对照 mudu
 - **线程模型**：每个线程一个 EventLoop，主循环接收连接，工作循环按轮询分配连接；零工作线程时由主循环处理 I/O。
 - **TCP 与缓冲**：IPv4 非阻塞 socket、连接生命周期管理、Buffer 读写缓冲、跨线程发送、半关闭及对端 EOF 后排空已有输出。
 - **排空写停滞超时**：在首次 `start()` 尝试前调用 `TcpServer::setWriteDrainTimeout(seconds)` 为接入连接配置，默认 `0.0` 表示禁用。`TcpConnection` 同名接口可单独配置。关闭期间有积压且持续无写进展时，超时触发强制关闭。接口约定见 [设计文档](doc/design.md)。
+- **异步停机**：`TcpServer::stop(cb)` 停接后等待存量连接关闭，默认执行 `shutdown()` 排空输出，也可预先设置 `setConnectionStopCallback()` 由协议收尾。`stop(seconds, cb)` 支持设置总等待期限，`0.0` 直接强关。连接移表归零后在 baseLoop 执行 `cb`。
 - **基础设施**：同步流式日志、日志级别过滤、时间戳与项目断言；CMake target 传递 C++17 和线程依赖。
 
 公共头文件位于 [include/netlib/](include/netlib/)，正式示例位于 [examples/](examples/)，测试位于 [tests/](tests/)。线程归属、回调和对象生命周期约定见 [设计文档](doc/design.md)。
@@ -173,7 +174,7 @@ scripts/test_install.sh -j 2
 ## 当前边界
 
 - 网络层目前支持 IPv4，默认事件后端为 epoll。连接空闲超时和协议心跳由上层协议或应用负责。
-- TcpServer 在主循环所属线程、事件分发之外同步析构；显式异步 stop 与业务层优雅下线仍待后续讨论。
+- TcpServer 在主循环所属线程同步析构并回收工作线程。业务层可使用 `stop()` 及单连接停机回调组织优雅下线。线程与生命周期约定见 [设计文档](doc/design.md)。
 - 协程与调度相关代码保留为学习原型，工程化审查及与网络层的整合尚未完成。
 
 更多待办与暂缓事项见 [项目进度](doc/progress.md)。

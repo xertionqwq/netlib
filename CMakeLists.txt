@@ -70,7 +70,7 @@ if(NETLIB_BUILD_TESTS)
         add_executable(${server_target} tests/test_tcpserver.cpp tests/test_tcpserver_peer.cpp)
         target_link_libraries(${server_target} PRIVATE netlib)
         target_link_options(${server_target} PRIVATE "-Wl,--wrap=socket" "-Wl,--wrap=accept4"
-            "-Wl,--wrap=getsockname" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=close")
+            "-Wl,--wrap=getsockname" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=close" "-Wl,--wrap=epoll_wait")
         add_test(NAME ${server_target} COMMAND ${server_target})
         set_tests_properties(${server_target} PROPERTIES TIMEOUT 25)
     endforeach()

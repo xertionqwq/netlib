@@ -120,10 +120,17 @@
 
 源码：[tcpServer.h](../include/netlib/tcpServer.h)。
 
-- 构造、配置、启动与析构均在 baseLoop 线程执行。配置仅允许在首次启动尝试之前；重复及重入 start、启动后修改配置均抛 std::logic_error。start 传递初始化回调，工作线程就绪后再监听；失败回收线程池，不支持重试。
+- 构造、配置、启动与析构均在 baseLoop 线程执行。首次尝试 `start()` 或请求 `stop()` 后，配置及后续 `start()` 均抛 `std::logic_error`。start 传递初始化回调，工作线程就绪后再监听；失败回收线程池，不支持重试。
 - `TcpServer::setWriteDrainTimeout(double seconds)` 使用相同的秒数、默认值和负数校验。Server 在发布每个新连接前将该配置传给连接。
 - 接入先 adopt fd，再查询地址、生成名称、构造并配置连接、入表。异常回滚未建立连接；建立任务在 I/O loop 排队并检查 Server 存活标志，注册失败清理 Channel 后通知 baseLoop 移表，后续连接仍可接入。
 - connections_ 仅在 baseLoop 修改。关闭通知排队到 baseLoop，捕获 Server 存活标志及连接弱引用，确认存活后才访问 Server；移表后按值持有连接，交给所属 I/O loop 执行 connectDestroyed。
 - 连接、写完成回调可为空；默认消息回调消费输入，显式清空该回调时也采用此策略。用户回调应不抛异常，工作线程回调不得同步等待正在析构的 baseLoop。
-- 在事件分发之外析构：先使存活标志失效并停止接入，清理 baseLoop 连接，再向每个工作 loop 提交清理及下一轮队列确认；即使连接已移表也等待此前任务和本批回调结束，最后释放连接表、停止并回收线程池。工作 loop 不得自行退出，否则无法完成同步确认。
-- Server 析构按强制清理处理，不承诺待发数据排空，业务层优雅下线由应用组织。外部引用可能延后 fd 关闭；Server 销毁后不能继续使用其工作 loop 指针，或对保留连接调用需要该 loop 的方法。
+
+### 异步停机
+
+- `stop(cb)` 可从任意线程请求，调用期间须保证 Server 和 baseLoop 存活。首次有效请求生效，后续请求直接返回。监听 Channel 始终在 baseLoop 待办任务中摘除，停机请求后的残留接入直接丢弃。监听摘除后查询 `listenAddress()` 抛 `std::logic_error`。
+- 存量连接的停机动作在各自 I/O loop 排队，已入表的在途连接先完成建立。`setConnectionStopCallback(cb)` 在首次 `start()` 或 `stop()` 前配置，在连接仍为 Connected 时调用。缺省和空回调都执行 `conn->shutdown()`。自定义回调可继续处理协议请求、发送最终响应，再关闭写端。
+- `stop(cb)` 等待连接关闭归零，无总死线。`stop(seconds, cb)` 的正数参数为 baseLoop 发起停机后的总等待秒数，到期时向剩余连接的 I/O loop 排队强关。`0.0` 直接排队强关并跳过单连接停机动作。负数在调用线程抛 `std::invalid_argument`，重复请求也先做参数校验。
+- 最后一条连接移表并排入 `connectDestroyed()` 后，取消总死线并将完成回调排队到 baseLoop。零工作线程时，完成回调排在这次连接清理之后。工作 loop 继续运行，线程池由 Server 析构回收。
+- 析构在 baseLoop 线程执行，通常安排在事件分发之外。停接后、没有归 baseLoop 的连接时，也可在 baseLoop 的定时回调中析构。析构使存活标志失效，取消总死线并阻止同批已取出的死线回调访问 Server，尚未执行的停机完成回调随之失效。
+- 析构按原有同步屏障强制清理。先停止接入并清理 baseLoop 连接，再等待各工作 loop 的清理及下一轮任务确认，最后回收线程池。工作 loop 不得自行退出。外部引用可能延后 fd 关闭，Server 销毁后不能继续使用其工作 loop 指针，或对保留连接调用需要该 loop 的方法。

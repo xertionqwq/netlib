@@ -9,3 +9,16 @@ std::unique_ptr<netlib::TcpServer> makeServerInOtherTranslationUnit(
 void startServerInOtherTranslationUnit(netlib::TcpServer& server) {
     server.start();
 }
+
+void stopServerInOtherTranslationUnit(netlib::TcpServer& server, netlib::TcpServer::StopCallback cb) {
+    server.stop(std::move(cb));
+}
+
+void stopServerInOtherTranslationUnit(netlib::TcpServer& server, double seconds, netlib::TcpServer::StopCallback cb) {
+    server.stop(seconds, std::move(cb));
+}
+
+void setConnectionStopCallbackInOtherTranslationUnit(netlib::TcpServer& server,
+                                                     netlib::TcpServer::ConnectionStopCallback cb) {
+    server.setConnectionStopCallback(std::move(cb));
+}

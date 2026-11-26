@@ -6,6 +6,7 @@
 #include <string>
 #include <memory>
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 #include <stdexcept>
 #include <utility>
@@ -18,14 +19,18 @@
 #include "netlib/tcpConnection.h"
 #include "netlib/inetAddress.h"
 #include "netlib/noncopyable.h"
+#include "netlib/timerId.h"
 
 namespace netlib {
 
 // 构造、配置、启动与析构均在 baseLoop 线程执行。
-// 在事件分发之外析构；回调不得同步等待正在析构的 baseLoop，工作 loop 不得自行退出。
+// 通常在事件分发之外析构；停接后且无 baseLoop 连接时也可在 baseLoop 定时回调中析构。
+// 回调不得同步等待正在析构的 baseLoop，工作 loop 不得自行退出。
 class TcpServer : private Noncopyable {
 public:
     using ThreadInitCallback = std::function<void(EventLoop *)>;
+    using StopCallback = std::function<void()>;
+    using ConnectionStopCallback = std::function<void(const TcpConnectionPtr &)>;
 
     // 枚举, 是否复用端口
     enum class Option {
@@ -41,7 +46,12 @@ public:
 
     const std::string &ipPort() const { return ipPort_; }
     // ipPort() 保留构造配置；此接口查询实际绑定地址，仅在 baseLoop 线程调用。
-    InetAddress listenAddress() const { return acceptor_->listenAddress(); }
+    InetAddress listenAddress() const {
+        loop_->assertInLoopThread();
+        if (!acceptor_)
+            throw std::logic_error("TcpServer listener has been stopped");
+        return acceptor_->listenAddress();
+    }
     const std::string &name() const { return name_; }
     EventLoop *getLoop() const { return loop_; }
 
@@ -63,19 +73,31 @@ public:
         writeCompleteCallback_ = std::move(cb);
     }
     void setWriteDrainTimeout(double seconds);
+    void setConnectionStopCallback(ConnectionStopCallback cb) {
+        checkConfigurable();
+        connectionStopCallback_ = std::move(cb);
+    }
 
     // 设置底层 subLoop 的个数
     void setThreadNum(int numThreads);
 
     // 开启服务器监听
     void start();
+    // 可跨线程请求停机；完成回调排队到 baseLoop，调用期间 Server 与 baseLoop 必须存活。
+    void stop(StopCallback cb = {});
+    void stop(double maxWaitSeconds, StopCallback cb = {});
 
 private:
     void checkConfigurable() const {
         loop_->assertInLoopThread();
-        if (startAttempted_)
-            throw std::logic_error("Cannot configure TcpServer after startup was attempted");
+        if (startAttempted_ || stopRequested_.load())
+            throw std::logic_error("Cannot configure TcpServer after a start or stop request");
     }
+    void queueStop(std::optional<double> maxWaitSeconds, StopCallback cb);
+    void stopInLoop(std::optional<double> maxWaitSeconds, StopCallback cb);
+    void forceCloseConnections();
+    void cancelStopDeadline();
+    void finishStop();
     /*
     ** 接受新连接与断开连接
     */
@@ -97,12 +119,19 @@ private:
     ConnectionCallback connectionCallback_;       // 有新连接时的回调
     MessageCallback messageCallback_;             // 有读写消息时的回调
     WriteCompleteCallback writeCompleteCallback_; // 消息发送完以后的回调
+    ConnectionStopCallback connectionStopCallback_;
 
     ThreadInitCallback threadInitCallback_; // loop 线程初始化的回调
     double writeDrainTimeout_ = 0.0;
     bool startAttempted_; // 以下启动状态仅在 baseLoop 线程访问
     bool started_;
     std::shared_ptr<std::atomic_bool> alive_; // 跨线程任务的存活标志，不延长 Server 本身的生命周期
+    std::atomic_bool stopRequested_{false};
+    bool stopping_ = false; // 以下停机状态仅在 baseLoop 线程访问
+    bool stopped_ = false;
+    StopCallback stopCallback_;
+    TimerId stopDeadline_;
+    std::shared_ptr<bool> stopDeadlineCanceled_;
 
     std::size_t nextConnId_;    // 连接计数
     ConnectionMap connections_; // 保存所有连接
@@ -136,6 +165,7 @@ inline TcpServer::~TcpServer() {
                     << " ] destructing\n";
 
     alive_->store(false);
+    cancelStopDeadline();
     acceptor_.reset(); // 先停止接入，不能等成员自动析构时才关闭监听。
     auto connections = std::move(connections_);
     for (const auto& item : connections) {
@@ -193,8 +223,8 @@ inline void TcpServer::setWriteDrainTimeout(double seconds) {
 // loop.loop() 留给用户调用
 inline void TcpServer::start() {
     loop_->assertInLoopThread();
-    if (startAttempted_)
-        throw std::logic_error("TcpServer can only be started once");
+    if (startAttempted_ || stopRequested_.load())
+        throw std::logic_error("TcpServer cannot start after a start or stop request");
     startAttempted_ = true;
     try {
         threadPool_->start(threadInitCallback_);
@@ -206,6 +236,104 @@ inline void TcpServer::start() {
     }
 }
 
+inline void TcpServer::stop(StopCallback cb) {
+    queueStop(std::nullopt, std::move(cb));
+}
+
+inline void TcpServer::stop(double maxWaitSeconds, StopCallback cb) {
+    if (maxWaitSeconds < 0.0)
+        throw std::invalid_argument("TcpServer stop timeout must be nonnegative");
+    queueStop(maxWaitSeconds, std::move(cb));
+}
+
+inline void TcpServer::queueStop(std::optional<double> maxWaitSeconds, StopCallback cb) {
+    if (stopRequested_.exchange(true))
+        return;
+
+    const std::weak_ptr<std::atomic_bool> weak = alive_;
+    try {
+        loop_->queueInLoop([this, weak, maxWaitSeconds, cb = std::move(cb)]() mutable {
+            auto alive = weak.lock();
+            if (alive && alive->load())
+                stopInLoop(maxWaitSeconds, std::move(cb));
+        });
+    } catch (...) {
+        stopRequested_.store(false);
+        throw;
+    }
+}
+
+inline void TcpServer::stopInLoop(std::optional<double> maxWaitSeconds, StopCallback cb) {
+    loop_->assertInLoopThread();
+    stopping_ = true;
+    acceptor_.reset();
+    stopCallback_ = std::move(cb);
+    if (!started_ || connections_.empty()) {
+        finishStop();
+        return;
+    }
+
+    if (maxWaitSeconds && *maxWaitSeconds == 0.0) {
+        forceCloseConnections();
+        return;
+    }
+    if (maxWaitSeconds && *maxWaitSeconds > 0.0) {
+        auto canceled = std::make_shared<bool>(false);
+        stopDeadline_ = loop_->runAfter(*maxWaitSeconds, [this, canceled] {
+            // 同批到期任务可能已被取出，取消标记保护 this。
+            if (*canceled)
+                return;
+            stopDeadlineCanceled_.reset();
+            stopDeadline_ = TimerId();
+            forceCloseConnections();
+        });
+        stopDeadlineCanceled_ = std::move(canceled);
+    }
+
+    for (const auto& item : connections_) {
+        const auto& conn = item.second;
+        // 在途连接的建立任务已经排队，停机动作在其后执行。
+        conn->getLoop()->queueInLoop([conn, alive = alive_, stopCb = connectionStopCallback_] {
+            if (!alive->load() || !conn->connected())
+                return;
+            if (stopCb)
+                stopCb(conn);
+            else
+                conn->shutdown();
+        });
+    }
+}
+
+inline void TcpServer::forceCloseConnections() {
+    loop_->assertInLoopThread();
+    for (const auto& item : connections_) {
+        const auto& conn = item.second;
+        conn->getLoop()->queueInLoop([conn] { conn->forceClose(); });
+    }
+}
+
+inline void TcpServer::cancelStopDeadline() {
+    if (stopDeadlineCanceled_) {
+        *stopDeadlineCanceled_ = true;
+        loop_->cancel(stopDeadline_);
+        stopDeadlineCanceled_.reset();
+        stopDeadline_ = TimerId();
+    }
+}
+
+inline void TcpServer::finishStop() {
+    cancelStopDeadline();
+    stopped_ = true;
+    if (stopCallback_) {
+        const std::weak_ptr<std::atomic_bool> weak = alive_;
+        loop_->queueInLoop([weak, cb = std::move(stopCallback_)] {
+            auto alive = weak.lock();
+            if (alive && alive->load())
+                cb();
+        });
+    }
+}
+
 // 有一个新客户的连接, acceptor 就会执行这个连接
 inline void TcpServer::newConnection(int sockfd, const InetAddress &peerAddr) {
     loop_->assertInLoopThread();
@@ -213,7 +341,7 @@ inline void TcpServer::newConnection(int sockfd, const InetAddress &peerAddr) {
     bool inserted = false;
     try {
         auto socket = Socket::adopt(sockfd); // 此后所有异常路径都由唯一持有者回收 fd。
-        if (!started_ || !alive_->load())
+        if (!started_ || stopping_ || stopRequested_.load() || !alive_->load())
             return;
         EventLoop *ioLoop = threadPool_->getNextLoop();
         connName = name_ + ipPort_ + '#' + std::to_string(nextConnId_);
@@ -301,6 +429,8 @@ inline void TcpServer::removeConnectionInLoop(const TcpConnectionPtr &conn) {
     EventLoop *ioLoop = conn->getLoop();
     ioLoop->queueInLoop([conn]
                         { conn->connectDestroyed(); });
+    if (stopping_ && !stopped_ && connections_.empty())
+        finishStop();
 }
 
 } // namespace netlib
