@@ -65,9 +65,13 @@
 - Socket::accept 要求非空地址指针，成功返回 NONBLOCK/CLOEXEC fd；失败返回 -1、保留 errno，不修改对端地址。shutdownWrite 仅关闭内核写端，用户态缓冲排空由连接层组织。
 - Acceptor 在所属线程检查 loop 后创建、配置并绑定监听 socket，reuseport 默认 false。构造不监听、不注册读事件；配置、监听、查询与析构同样要求所属线程，loop 必须比 Acceptor 存活更久，回调期间不能销毁 Acceptor。
 - listen 在内核监听与 Channel 注册均成功后置位，重复调用直接返回；注册失败可重试或销毁，此时内核 socket 可能已监听。
-- 当前 LT 模式每次读就绪接收一个连接。EINTR、EAGAIN/EWOULDBLOCK 直接返回，其他错误记日志；EMFILE 恢复能力见 progress 待办。
+- 当前 LT 模式每次读就绪接收一个连接。EINTR、EAGAIN/EWOULDBLOCK 直接返回，其他错误记日志。
+- Acceptor 构造时尝试以 `O_CLOEXEC` 打开 `/dev/null` 作为预留 fd，打开失败记录警告并继续。缺少预留 fd 时，成功接入和冷却到期都会尝试补回。
+- 遇到 `EMFILE` 时，若有预留 fd，则释放该 fd 并重试一次 `accept4`。成功时立即关闭接出的连接，再尝试补回预留 fd。重试未成功时也尝试补回，重试错误为 `EMFILE` 或 `ENFILE` 才进入冷却。
+- `EMFILE` 时缺少预留 fd，或首次接入即遇到 `ENFILE`，停用监听 Channel 的读事件 50 ms，再由所属 EventLoop 恢复。`ENFILE` 路径保留现有预留 fd。冷却期间内核 socket 继续监听，`listening()` 仍为真，已排队连接可在恢复后接入。
 - 调用新连接回调时转交 fd 所有权，回调负责接管及异常清理；对端地址引用仅在本次调用有效。Acceptor 不在回调抛异常后无条件 close，未设置回调时直接关闭 fd。
-- 析构先禁用并移除监听 Channel，再由 Socket 关闭 fd。listenAddress 在所属监听 loop（Server 的 baseLoop）线程查询实际绑定地址，支持端口 0；TcpServer::ipPort 保留构造配置字符串。
+- 析构时先标记并取消冷却恢复任务，再禁用和移除监听 Channel，随后释放预留 fd，监听 fd 由 Socket 关闭。已取入定时批次的恢复回调通过取消标记跳过对已销毁 Acceptor 的访问。
+- listenAddress 在所属监听 loop（Server 的 baseLoop）线程查询实际绑定地址，支持端口 0；TcpServer::ipPort 保留构造配置字符串。
 
 ## TcpConnection
 

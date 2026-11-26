@@ -2,6 +2,7 @@
 #define NETLIB_ACCEPTOR_H
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 #include <functional>
@@ -14,6 +15,7 @@
 #include "netlib/noncopyable.h"
 #include "netlib/socket.h"
 #include "netlib/log.h"
+#include "netlib/timerId.h"
 
 namespace netlib{
 
@@ -52,7 +54,12 @@ public:
 
     static int createNonblockingOrDie();
 private:
+    // 暂停连接的等待时间, 50ms
+    static constexpr double kAcceptRetryDelaySeconds = 0.05;
+
     void handleRead();
+    void pauseAccepting();
+    void resumeAccepting();
 
     // variable
     EventLoop *loop_; // 借用指针，不负责释放
@@ -60,6 +67,10 @@ private:
     std::unique_ptr<Channel> acceptChannel_;      // 管理监听事件，fd 由 Socket 持有
     NewConnectionCallback newConnectionCallback_; // 连接建立时负责执行的回调
     bool listening_; // 监听和事件注册均已成功
+    int idleFd_ = -1;
+    bool acceptPaused_ = false;
+    TimerId resumeTimerId_;
+    std::shared_ptr<bool> resumeCanceled_;
 };
 
 /*
@@ -81,12 +92,25 @@ inline Acceptor::Acceptor(EventLoop *loop, const InetAddress &listenAddr, bool r
     // 设置读回调为新建连接 fd
     acceptChannel_->setReadCallback([this](Timestamp)
                                     { handleRead(); });
+
+    idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (idleFd_ < 0) {
+        const int savedErrno = errno;
+        NETLIB_LOG_WARN << "Acceptor::Acceptor open /dev/null errno=" << savedErrno;
+    }
 }
 
 inline Acceptor::~Acceptor() {
     loop_->assertInLoopThread();
+    if (acceptPaused_) {
+        *resumeCanceled_ = true;
+        loop_->cancel(resumeTimerId_);
+        acceptPaused_ = false;
+    }
     acceptChannel_->disableAll();
     acceptChannel_->remove();
+    if (idleFd_ >= 0)
+        ::close(idleFd_);
 }
 
 // 开始监听
@@ -122,6 +146,8 @@ inline void Acceptor::handleRead() {
     const int savedErrno = errno;
 
     if (connfd >= 0) {
+        if (idleFd_ < 0)
+            idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         // 连接成功, 进入连接回调
         if (newConnectionCallback_) { // 有新连接回调，由回调负责 fd 的后续生命周期
             newConnectionCallback_(connfd, connAddr);
@@ -137,10 +163,60 @@ inline void Acceptor::handleRead() {
 
     NETLIB_LOG_ERROR << "Acceptor::handleRead accept fd=" << acceptSocket_.fd()
                      << " errno=" << savedErrno;
-    if (savedErrno == EMFILE) {
+    if (savedErrno == EMFILE) { // 该进程的 fd 配额已用完
         NETLIB_LOG_ERROR << "Acceptor::handleRead socket fd limit reached"
                          << " fd=" << acceptSocket_.fd() << " errno=" << savedErrno;
+        if (idleFd_ >= 0) {
+            ::close(idleFd_);
+            // 拿出新连接并且迅速断掉
+            idleFd_ = ::accept4(acceptSocket_.fd(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            const int retryErrno = idleFd_ < 0 ? errno : 0;
+            if (idleFd_ >= 0)
+                ::close(idleFd_);
+            // 重新占回坑位
+            idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (retryErrno != EMFILE && retryErrno != ENFILE)
+                return;
+        }
+        pauseAccepting();
+    } else if (savedErrno == ENFILE) { // 整台机器的 fd 配额已用完
+        pauseAccepting();
     }
+}
+
+// 暂停接受连接
+inline void Acceptor::pauseAccepting() {
+    if (acceptPaused_ || !listening_)
+        return;
+
+    resumeCanceled_ = std::make_shared<bool>(false);
+    acceptPaused_ = true;
+    try {
+        acceptChannel_->disableReading();
+        resumeTimerId_ = loop_->runAfter(kAcceptRetryDelaySeconds, [this, canceled = resumeCanceled_] {
+            // TimerQueue 已取入本批的回调仍会执行，检查标记后再访问 Acceptor。
+            if (!*canceled)
+                resumeAccepting();
+        });
+    } catch (...) {
+        resumeAccepting();
+        throw;
+    }
+}
+
+// 定时恢复(由 pause 完成)
+inline void Acceptor::resumeAccepting() {
+    loop_->assertInLoopThread();
+    if (!acceptPaused_)
+        return;
+
+    acceptPaused_ = false;
+    resumeTimerId_ = TimerId();
+    resumeCanceled_.reset();
+    if (idleFd_ < 0)
+        idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (listening_ && !acceptChannel_->isReading())
+        acceptChannel_->enableReading();
 }
 
 }; // netlib

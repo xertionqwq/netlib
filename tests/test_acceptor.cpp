@@ -1,7 +1,10 @@
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
@@ -28,14 +31,22 @@ static int socketCalls = 0;
 static int nextSocketError = 0;
 static int watchedFd = -1;
 static int watchedUpdates = 0;
+static bool watchedReading = false;
+static Timestamp watchedDisabledAt;
+static Timestamp watchedEnabledAt;
 static bool failNextAdd = false;
-static int nextAcceptError = 0;
+static std::deque<int> acceptErrors;
+static int acceptCalls = 0;
 static int lastAcceptedFd = -1;
-static bool quitAfterAccept = false;
+static EventLoop::Functor afterAccept;
+static int idleOpenCalls = 0;
+static int lastIdleFd = -1;
+static int nextIdleOpenError = 0;
 
 extern "C" int __real_socket(int, int, int);
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __real_epoll_ctl(int, int, int, epoll_event*);
+extern "C" int __real_open(const char*, int, ...);
 
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
     ++socketCalls;
@@ -55,33 +66,56 @@ extern "C" int __wrap_epoll_ctl(int epfd, int operation, int fd, epoll_event* ev
             return -1;
         }
     }
-    return __real_epoll_ctl(epfd, operation, fd, event);
+    const int result = __real_epoll_ctl(epfd, operation, fd, event);
+    if (result == 0 && fd == watchedFd) {
+        watchedReading = operation != EPOLL_CTL_DEL && (event->events & EPOLLIN);
+        if (operation == EPOLL_CTL_DEL)
+            watchedDisabledAt = Timestamp::now();
+        else if (watchedReading)
+            watchedEnabledAt = Timestamp::now();
+    }
+    return result;
 }
 
-// 真实 epoll 和本机连接触发接入；仅对单次系统调用失败进行注入。
+// 真实 epoll 和本机连接触发接入，按顺序注入指定的 accept4 错误。
 extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
+    ++acceptCalls;
     int result;
-    if (nextAcceptError != 0) {
-        errno = std::exchange(nextAcceptError, 0);
+    if (!acceptErrors.empty()) {
+        const int error = acceptErrors.front();
+        acceptErrors.pop_front();
+        errno = error;
         result = -1;
     } else {
         result = __real_accept4(fd, address, length, flags);
     }
     const int savedErrno = errno;
     lastAcceptedFd = result;
-    if (std::exchange(quitAfterAccept, false)) {
-        EventLoop* loop = loopPtr;
-        loop->queueInLoop([loop] { loop->quit(); });
-    }
+    if (afterAccept)
+        loopPtr->queueInLoop(std::exchange(afterAccept, {}));
     errno = savedErrno;
     return result;
 }
 
 static void check(bool condition, const char* message) {
     if (!condition) {
-        std::cerr << "test_acceptor failed: " << message << '\n';
+        // stderr 可能正在捕获日志，测试失败信息直接写到 stdout。
+        std::cout << "test_acceptor failed: " << message << std::endl;
         std::exit(EXIT_FAILURE);
     }
+}
+
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+    check(std::strcmp(path, "/dev/null") == 0 && flags == (O_RDONLY | O_CLOEXEC),
+          "idle fd open used an unexpected path or flags");
+    ++idleOpenCalls;
+    if (nextIdleOpenError != 0) {
+        errno = std::exchange(nextIdleOpenError, 0);
+        lastIdleFd = -1;
+    } else {
+        lastIdleFd = __real_open(path, flags);
+    }
+    return lastIdleFd;
 }
 
 static void checkClosed(int fd) {
@@ -260,7 +294,7 @@ static void test_missing_callback_closes_connection() {
         listenerFd = lastSocketFd;
         acceptor.listen();
         auto client = connectClient(listenerFd);
-        quitAfterAccept = true;
+        afterAccept = [&] { loop.quit(); };
         loop.loop();
         check(lastAcceptedFd >= 0, "no connection was accepted");
         checkClosed(lastAcceptedFd);
@@ -285,10 +319,10 @@ static void test_accept_errors() {
         });
         acceptor.listen();
         auto client = connectClient(listenerFd);
-        nextAcceptError = error;
-        quitAfterAccept = true;
+        acceptErrors = {error};
+        afterAccept = [&] { loop.quit(); };
         loop.loop();
-        check(nextAcceptError == 0 && callbacks == 0, "injected accept error was not handled");
+        check(acceptErrors.empty() && callbacks == 0, "injected accept error was not handled");
         const auto output = capture.output();
         if (error == EAGAIN || error == EINTR) {
             check(output.empty(), "normal accept condition produced an error log");
@@ -300,6 +334,154 @@ static void test_accept_errors() {
                 check(output.find("socket fd limit reached") != std::string::npos,
                       "fd exhaustion was not identified");
         }
+    }
+}
+
+static void test_emfile_rejects_one_client_without_pausing() {
+    for (bool failRefill : {false, true}) {
+        StderrCapture capture;
+        EventLoop loop(-1);
+        int listenerFd;
+        {
+            Acceptor acceptor(&loop, InetAddress("127.0.0.1", 0));
+            listenerFd = lastSocketFd;
+            watchedFd = listenerFd;
+            acceptor.listen();
+            const int initialFlags = ::fcntl(lastIdleFd, F_GETFD);
+            check(initialFlags >= 0 && (initialFlags & FD_CLOEXEC), "acceptor did not reserve a CLOEXEC fd");
+            const int updates = watchedUpdates, initialAccepts = acceptCalls;
+            int callbacks = 0;
+            acceptor.setNewConnectionCallback([&](int fd, const InetAddress&) {
+                Socket owned(fd);
+                ++callbacks;
+                loop.quit();
+            });
+
+            auto rejectedClient = connectClient(listenerFd);
+            std::unique_ptr<Socket> nextClient;
+            acceptErrors = {EMFILE};
+            if (failRefill)
+                nextIdleOpenError = EMFILE;
+            afterAccept = [&] {
+                check(acceptCalls == initialAccepts + 2 && callbacks == 0,
+                      "EMFILE recovery did not accept and reject the queued client");
+                check(watchedReading && watchedUpdates == updates, "EMFILE fast path paused the listener");
+                check((lastIdleFd < 0) == failRefill, "EMFILE fast path did not attempt to refill the idle fd");
+                pollfd entry{rejectedClient->fd(), POLLIN, 0};
+                char byte;
+                check(::poll(&entry, 1, 2000) == 1 && ::read(entry.fd, &byte, 1) == 0,
+                      "rejected client did not receive EOF");
+                nextClient = connectClient(listenerFd);
+            };
+            loop.runAfter(2.0, [] { check(false, "client after EMFILE was not accepted"); });
+            loop.loop();
+            check(callbacks == 1 && watchedUpdates == updates && lastIdleFd >= 0,
+                  "next client did not enter normally or replenish the idle fd");
+        }
+        checkClosed(listenerFd);
+        checkClosed(lastIdleFd);
+        watchedFd = -1;
+    }
+}
+
+static void test_fd_exhaustion_pauses_and_resumes() {
+    const struct {
+        bool hasIdleFd;
+        int error;
+        int retryError;
+    } cases[] = {
+        {false, EMFILE, 0},
+        {true, EMFILE, EMFILE},
+        {true, EMFILE, ENFILE},
+        {true, ENFILE, 0},
+    };
+    for (const auto& scenario : cases) {
+        StderrCapture capture;
+        EventLoop loop(-1);
+        if (!scenario.hasIdleFd)
+            nextIdleOpenError = EMFILE;
+        auto acceptor = std::make_unique<Acceptor>(&loop, InetAddress("127.0.0.1", 0));
+        const int listenerFd = lastSocketFd, initialIdleFd = lastIdleFd;
+        if (!scenario.hasIdleFd)
+            check(initialIdleFd < 0 && capture.output().find("Acceptor::Acceptor open /dev/null errno="
+                      + std::to_string(EMFILE)) != std::string::npos, "idle fd failure did not warn");
+
+        watchedFd = listenerFd;
+        acceptor->listen();
+        const int updates = watchedUpdates, opens = idleOpenCalls;
+        const int acceptsAtPause = acceptCalls + (scenario.retryError == 0 ? 1 : 2);
+        auto client = connectClient(listenerFd);
+        const auto peer = localAddress(client->fd());
+        acceptErrors = {scenario.error};
+        if (scenario.retryError != 0) {
+            acceptErrors.push_back(scenario.retryError);
+            nextIdleOpenError = scenario.retryError;
+        }
+        int callbacks = 0;
+        acceptor->setNewConnectionCallback([&](int fd, const InetAddress& address) {
+            Socket owned(fd);
+            check(watchedReading && watchedUpdates == updates + 2 && acceptCalls == acceptsAtPause + 1,
+                  "listener did not resume once before accepting the queued client");
+            check(!(watchedEnabledAt < addTime(watchedDisabledAt, 0.05)), "listener resumed before 50 ms");
+            check(address.port() == ::ntohs(peer.sin_port) && lastIdleFd >= 0,
+                  "resume lost the queued connection or did not replenish the idle fd");
+            ++callbacks;
+            loop.quit();
+        });
+        afterAccept = [&] {
+            check(!watchedReading && watchedUpdates == updates + 1 && acceptCalls == acceptsAtPause &&
+                  acceptErrors.empty() && callbacks == 0 && acceptor->listening(),
+                  "fd exhaustion did not disable read events while preserving listen state");
+            acceptor->listen();
+            check(watchedUpdates == updates + 1, "repeated listen bypassed cooldown");
+            if (scenario.error == ENFILE)
+                check(lastIdleFd == initialIdleFd && ::fcntl(initialIdleFd, F_GETFD) >= 0 &&
+                      idleOpenCalls == opens, "ENFILE disturbed the existing idle fd");
+            else
+                check(lastIdleFd < 0, "fd exhaustion did not exercise recovery without an idle fd");
+        };
+        loop.runAfter(2.0, [] { check(false, "cooldown did not deliver the queued client"); });
+        loop.loop();
+        check(callbacks == 1, "fd exhaustion lost the queued client");
+        acceptor.reset();
+        checkClosed(listenerFd);
+        checkClosed(lastIdleFd);
+        watchedFd = -1;
+    }
+}
+
+static void test_destroy_while_accepting_paused() {
+    for (bool sameTimerBatch : {false, true}) {
+        StderrCapture capture;
+        EventLoop loop(-1);
+        auto acceptor = std::make_unique<Acceptor>(&loop, InetAddress("127.0.0.1", 0));
+        const int listenerFd = lastSocketFd, idleFd = lastIdleFd;
+        watchedFd = listenerFd;
+        acceptor->listen();
+        const int updates = watchedUpdates, initialAccepts = acceptCalls;
+        auto client = connectClient(listenerFd);
+        acceptErrors = {ENFILE};
+        auto destroy = [&] {
+            acceptor.reset();
+            checkClosed(listenerFd);
+            checkClosed(idleFd);
+        };
+        afterAccept = [&] {
+            check(!watchedReading && watchedUpdates == updates + 1, "listener was not paused before destruction");
+            loop.runAfter(0.075, [&] { loop.quit(); });
+            if (sameTimerBatch) {
+                // 让析构与恢复一起到期，并让析构在该批次中先执行。
+                loop.runAt(Timestamp(1), destroy);
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            } else {
+                destroy();
+            }
+        };
+        loop.runAfter(2.0, [] { check(false, "listener did not reach cooldown teardown"); });
+        loop.loop();
+        check(!acceptor && watchedUpdates == updates + 1 && acceptCalls == initialAccepts + 1,
+              "resume timer touched the listener after destruction");
+        watchedFd = -1;
     }
 }
 
@@ -385,6 +567,9 @@ int main() {
     test_registration_retry_and_handoff();
     test_missing_callback_closes_connection();
     test_accept_errors();
+    test_emfile_rejects_one_client_without_pausing();
+    test_fd_exhaustion_pauses_and_resumes();
+    test_destroy_while_accepting_paused();
     test_callback_exception_ownership();
     test_socket_creation_failure();
     test_thread_affinity();
