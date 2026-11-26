@@ -18,3 +18,7 @@ void forceCloseTcpConnectionInOtherTranslationUnit(const netlib::TcpConnectionPt
 void forceCloseWithDelayInOtherTranslationUnit(const netlib::TcpConnectionPtr& conn, double seconds) {
     conn->forceCloseWithDelay(seconds);
 }
+
+void setWriteDrainTimeoutInOtherTranslationUnit(const netlib::TcpConnectionPtr& conn, double seconds) {
+    conn->setWriteDrainTimeout(seconds);
+}

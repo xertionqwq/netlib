@@ -101,7 +101,7 @@
 | forceCloseWithDelay | 正延迟保留当前状态，到期后按 forceClose 处理 |
 
 - shutdown 用 CAS 将 Connected 转为 Disconnecting，避免覆盖 Disconnected；跨线程任务持有连接，执行时重新检查状态。shutdownInLoop 在输出为空且无写事件时最多请求一次 shutdownWrite；本端先 shutdown 后再收到 EOF 也不会重复请求。
-- EOF 后停止重复读取；输出排空时先请求 FIN，再调用 handleClose，即使外部仍持有连接也能观察到 FIN。正常关闭仅保证已有输出缓冲排空，超时与强制中止边界见 progress。
+- EOF 后停止重复读取；输出排空时先请求 FIN，再调用 handleClose，即使外部仍持有连接也能观察到 FIN。
 - forceClose 支持 Connected 和 Disconnecting，即使在所属线程也排队，避免同步移除本批其他活跃 Channel；过期任务与重复关闭被忽略。
 - `forceCloseWithDelay(double seconds)` 支持 Connected 和 Disconnecting，其他状态直接返回。非正延迟直接调用 `forceClose()`。正延迟按秒调度，连接在到期前仍可按原状态发送或执行 `shutdown()`。
 - 定时回调只保存连接的弱引用，到期时若连接仍存活则调用 `forceClose()` 排队关闭。提前断开后，回调到期时跳过关闭。本接口支持跨线程调用，调用期间需保证连接和所属 EventLoop 存活。
@@ -109,11 +109,19 @@
 - connectDestroyed 在所属线程执行，允许取消未建立连接或重复清理；主动销毁已建立连接发出一次下线通知，不额外调用关闭回调。当前 Poller 允许重复 remove，保留两个清理入口的移除行为。
 - connectDestroyed 全程持有连接，Channel tie 保护事件分发，任务强引用保护排队执行；最后一个连接引用释放时才关闭 fd。逻辑关闭不等于立即释放 fd，外部引用也不能延长所属工作 loop 的有效期。
 
+### 输出排空写停滞超时
+
+- `TcpConnection::setWriteDrainTimeout(double seconds)` 默认为 `0.0`，表示禁用，负数抛 `std::invalid_argument`。可在连接发布前的 Connecting 阶段或所属 I/O loop 线程配置。连接正在排空且尚无检查时，启用后立即开始计时。已有检查按原调度时间唤醒，并使用最新的超时值。
+- 本端 `shutdown()` 或对端 EOF 使连接开始关闭时，若仍有待发输出，计时从 `shutdownInLoop()` 首次启动检查时开始。写出部分数据且仍有积压时更新最后进展时间。弱引用定时任务到期后按最后进展计算剩余时间，持续写停滞达到期限时排队强制关闭。
+- 关闭任务执行前再次确认仍有待排空输出。同批写事件排空缓冲并发出 FIN 后，连接仍可继续读取，直至对端 EOF。
+- 连接空闲超时和协议心跳由上层协议或应用负责。
+
 ## TcpServer
 
 源码：[tcpServer.h](../include/netlib/tcpServer.h)。
 
 - 构造、配置、启动与析构均在 baseLoop 线程执行。配置仅允许在首次启动尝试之前；重复及重入 start、启动后修改配置均抛 std::logic_error。start 传递初始化回调，工作线程就绪后再监听；失败回收线程池，不支持重试。
+- `TcpServer::setWriteDrainTimeout(double seconds)` 使用相同的秒数、默认值和负数校验。Server 在发布每个新连接前将该配置传给连接。
 - 接入先 adopt fd，再查询地址、生成名称、构造并配置连接、入表。异常回滚未建立连接；建立任务在 I/O loop 排队并检查 Server 存活标志，注册失败清理 Channel 后通知 baseLoop 移表，后续连接仍可接入。
 - connections_ 仅在 baseLoop 修改。关闭通知排队到 baseLoop，捕获 Server 存活标志及连接弱引用，确认存活后才访问 Server；移表后按值持有连接，交给所属 I/O loop 执行 connectDestroyed。
 - 连接、写完成回调可为空；默认消息回调消费输入，显式清空该回调时也采用此策略。用户回调应不抛异常，工作线程回调不得同步等待正在析构的 baseLoop。

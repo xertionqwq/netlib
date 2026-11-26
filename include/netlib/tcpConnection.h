@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <stdexcept>
 #include <string>
 #include <iostream>
 #include <utility>
@@ -89,9 +90,15 @@ public:
     void forceClose();
     // 到期后排队强制关闭，注册时保留当前连接状态。
     void forceCloseWithDelay(double seconds);
+    // 排空期间允许的连续写停滞秒数，0 表示禁用。
+    void setWriteDrainTimeout(double seconds);
 
 private:
     void shutdownInLoop();
+    bool hasPendingOutput() const;
+    void scheduleWriteDrainCheck(Timestamp deadline);
+    void checkWriteDrainTimeout();
+    void queueForceClose(bool requirePendingOutput);
     void forceCloseInLoop();
     void sendInLoop(const std::string &message);
     void sendInLoop(const void *message, size_t len);
@@ -136,6 +143,9 @@ private:
     std::atomic<StateE> state_; // 当前连接的状态, 原子变量
     bool reading_; // 所属 loop 线程访问；收到 EOF 后关闭读事件，继续排空已有输出
     bool writeShutdown_; // 仅在所属 loop 线程访问，记录是否已请求关闭写端
+    double writeDrainTimeout_ = 0.0; // 发布连接前或在所属 loop 中配置
+    bool writeDrainArmed_ = false;
+    Timestamp lastWriteProgressTime_;
 
     // 这里与 Acceptor 类似     Acceptor -> mainLoop
     // TcpConnection -> subLoop
@@ -260,8 +270,11 @@ inline void TcpConnection::handleWrite() {
             return;
         }
         outputBuf_.retrieve(static_cast<size_t>(n));
-        if (outputBuf_.readableBytes() > 0)
+        if (outputBuf_.readableBytes() > 0) {
+            if (writeDrainArmed_ && n > 0)
+                lastWriteProgressTime_ = Timestamp::now();
             return;
+        }
     }
 
     channel_->disableWriting();
@@ -426,28 +439,80 @@ inline void TcpConnection::shutdown() {
     }
 }
 
+inline void TcpConnection::setWriteDrainTimeout(double seconds) {
+    NETLIB_ASSERT(state_ == StateE::kConnecting || loop_->isInLoopTread());
+    if (seconds < 0.0)
+        throw std::invalid_argument("Write drain timeout must be nonnegative");
+    writeDrainTimeout_ = seconds;
+    if (state_ == StateE::kDisconnecting && seconds > 0.0 && !writeDrainArmed_ && hasPendingOutput())
+        shutdownInLoop();
+}
+
+inline bool TcpConnection::hasPendingOutput() const {
+    return channel_->isWriting() || outputBuf_.readableBytes() > 0;
+}
+
 inline void TcpConnection::shutdownInLoop() {
     loop_->assertInLoopThread();
     // 排队期间可能已断开；续发完成与排队的 shutdown 也可能先后到达这里。
-    if (state_ == StateE::kDisconnecting &&
-        !channel_->isWriting() && outputBuf_.readableBytes() == 0) {
-        if (!writeShutdown_) {
-            writeShutdown_ = true;
-            socket_->shutdownWrite();
+    if (state_ != StateE::kDisconnecting)
+        return;
+    if (hasPendingOutput()) {
+        if (writeDrainTimeout_ > 0.0 && !writeDrainArmed_) {
+            lastWriteProgressTime_ = Timestamp::now();
+            scheduleWriteDrainCheck(addTime(lastWriteProgressTime_, writeDrainTimeout_));
         }
-        // 对端已 EOF 时无需继续等待读取；先发送 FIN，外部引用仍可延迟 fd 析构。
-        if (!reading_)
-            handleClose();
+        return;
     }
+    if (!writeShutdown_) {
+        writeShutdown_ = true;
+        socket_->shutdownWrite();
+    }
+    // 对端已 EOF 时无需继续等待读取；先发送 FIN，外部引用仍可延迟 fd 析构。
+    if (!reading_)
+        handleClose();
+}
+
+inline void TcpConnection::scheduleWriteDrainCheck(Timestamp deadline) {
+    const std::weak_ptr<TcpConnection> weakSelf = shared_from_this();
+    loop_->runAt(deadline, [weakSelf] {
+        if (auto conn = weakSelf.lock())
+            conn->checkWriteDrainTimeout();
+    });
+    writeDrainArmed_ = true;
+}
+
+inline void TcpConnection::checkWriteDrainTimeout() {
+    loop_->assertInLoopThread();
+    writeDrainArmed_ = false;
+    if (state_ != StateE::kDisconnecting || writeDrainTimeout_ <= 0.0 || !hasPendingOutput())
+        return;
+
+    const Timestamp now = Timestamp::now();
+    if (now < lastWriteProgressTime_)
+        lastWriteProgressTime_ = now;
+    const Timestamp deadline = addTime(lastWriteProgressTime_, writeDrainTimeout_);
+    if (now < deadline)
+        scheduleWriteDrainCheck(deadline);
+    else
+        queueForceClose(/* requirePendingOutput = */ true);
 }
 
 inline void TcpConnection::forceClose() {
+    queueForceClose(false);
+}
+
+inline void TcpConnection::queueForceClose(bool requirePendingOutput) {
     StateE expected = StateE::kConnected;
     if (state_.compare_exchange_strong(expected, StateE::kDisconnecting) ||
         expected == StateE::kDisconnecting) {
         TcpConnectionPtr connPtr = shared_from_this();
         // 即使在 loop 线程中也排队，避免移除本批尚未分发的其他活跃 Channel。
-        loop_->queueInLoop([connPtr] { connPtr->forceCloseInLoop(); });
+        loop_->queueInLoop([connPtr, requirePendingOutput] {
+            // 定时器到期后，同一批的写事件仍可能排空输出并发送 FIN。
+            if (!requirePendingOutput || (connPtr->writeDrainTimeout_ > 0.0 && connPtr->hasPendingOutput()))
+                connPtr->forceCloseInLoop();
+        });
     }
 }
 

@@ -62,6 +62,7 @@ public:
         checkConfigurable();
         writeCompleteCallback_ = std::move(cb);
     }
+    void setWriteDrainTimeout(double seconds);
 
     // 设置底层 subLoop 的个数
     void setThreadNum(int numThreads);
@@ -98,6 +99,7 @@ private:
     WriteCompleteCallback writeCompleteCallback_; // 消息发送完以后的回调
 
     ThreadInitCallback threadInitCallback_; // loop 线程初始化的回调
+    double writeDrainTimeout_ = 0.0;
     bool startAttempted_; // 以下启动状态仅在 baseLoop 线程访问
     bool started_;
     std::shared_ptr<std::atomic_bool> alive_; // 跨线程任务的存活标志，不延长 Server 本身的生命周期
@@ -181,6 +183,13 @@ inline void TcpServer::setThreadNum(int numThreads) {
     threadPool_->setThreadNum(numThreads);
 }
 
+inline void TcpServer::setWriteDrainTimeout(double seconds) {
+    checkConfigurable();
+    if (seconds < 0.0)
+        throw std::invalid_argument("Write drain timeout must be nonnegative");
+    writeDrainTimeout_ = seconds;
+}
+
 // loop.loop() 留给用户调用
 inline void TcpServer::start() {
     loop_->assertInLoopThread();
@@ -225,6 +234,7 @@ inline void TcpServer::newConnection(int sockfd, const InetAddress &peerAddr) {
                                                 localAddr,
                                                 peerAddr
                                             );
+        conn->setWriteDrainTimeout(writeDrainTimeout_);
         // 回调设置路径 用户->TcpServer->TcpConnection->Channel->Poller notify->Channel 执行回调
         conn->setConnectionCallback(connectionCallback_);
         if (messageCallback_)

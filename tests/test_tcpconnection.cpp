@@ -21,6 +21,7 @@ TcpConnectionPtr makeTcpConnectionInOtherTranslationUnit(EventLoop* loop, int fd
 void shutdownTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
 void forceCloseTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
 void forceCloseWithDelayInOtherTranslationUnit(const TcpConnectionPtr& conn, double seconds);
+void setWriteDrainTimeoutInOtherTranslationUnit(const TcpConnectionPtr& conn, double seconds);
 
 namespace {
 const char* currentTest = "setup";
@@ -41,6 +42,8 @@ struct IoProbe {
     size_t shortSend = 0;
     int reads = 0, eofs = 0, shutdowns = 0;
     bool blockSends = false;
+    bool blockAfterShortSend = false;
+    Timestamp shortWriteTime;
 };
 IoProbe io;
 
@@ -82,6 +85,12 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t length, int flag
         if (io.shortSend != 0) {
             length = std::min(length, io.shortSend);
             io.shortSend = 0;
+            const ssize_t n = __real_send(fd, data, length, flags);
+            if (n > 0 && io.blockAfterShortSend) {
+                io.shortWriteTime = Timestamp::now();
+                io.blockSends = true;
+            }
+            return n;
         }
     }
     return __real_send(fd, data, length, flags);
@@ -813,6 +822,135 @@ void test_cross_thread_force_close_with_delay() {
     check(f.conn->disconnected() && closed == 1, "cross-thread delayed close did not close exactly once");
 }
 
+void test_write_drain_timeout_after_peer_eof() {
+    for (bool enableAfterEof : {false, true}) {
+        Fixture f;
+        constexpr double timeout = 0.05;
+        if (!enableAfterEof)
+            setWriteDrainTimeoutInOtherTranslationUnit(f.conn, timeout);
+        int closed = 0, completed = 0;
+        Timestamp earliest;
+        f.conn->setWriteCompleteCallback([&](const TcpConnectionPtr&) { ++completed; });
+        f.conn->setCloseCallback([&](const TcpConnectionPtr& c) {
+            check(c->disconnected() && io.eofs == 1 && !(Timestamp::now() < earliest),
+                  "stalled drain closed before its deadline or before peer EOF");
+            ++closed;
+            f.loop.quit();
+        });
+        f.conn->connectEstablished();
+        io.blockSends = true;
+        f.conn->send("blocked at peer EOF");
+        earliest = addTime(Timestamp::now(), timeout);
+        check(::shutdown(f.pair.peer(), SHUT_WR) == 0, "peer half-close failed");
+        if (enableAfterEof) {
+            f.loop.queueInLoop([&] {
+                check(io.eofs == 1 && !f.conn->connected() && !f.conn->disconnected(),
+                      "peer EOF did not leave the connection draining");
+                earliest = addTime(Timestamp::now(), timeout);
+                f.conn->setWriteDrainTimeout(timeout);
+            });
+        }
+        f.loop.runAfter(2.0, [] { check(false, "peer EOF drain timeout did not close the connection"); });
+        f.loop.loop();
+        check(closed == 1 && completed == 0 && io.shutdowns == 0, "stalled output was not abandoned");
+        f.conn.reset();
+        check(receiveUntilEof(f.pair.peer(), 0).empty(), "stalled output reached the peer");
+    }
+}
+
+void test_write_drain_progress_and_half_close() {
+    for (bool allowDrain : {false, true}) {
+        Fixture f;
+        constexpr double timeout = 0.06;
+        const std::string payload = "partial write followed by buffered output";
+        const std::string reply = "after FIN";
+        std::string received;
+        int closed = 0, completed = 0;
+        bool passedInitialDeadline = false;
+        f.conn->setWriteDrainTimeout(timeout);
+        f.conn->setWriteCompleteCallback([&](const TcpConnectionPtr&) { ++completed; });
+        f.conn->setMessageCallback([&](const TcpConnectionPtr&, Buffer* buffer, Timestamp) {
+            received += buffer->retrieveAllAsString();
+        });
+        f.conn->setCloseCallback([&](const TcpConnectionPtr&) {
+            check(passedInitialDeadline && !(Timestamp::now() < addTime(io.shortWriteTime, timeout)),
+                  "partial send failed to extend the drain deadline");
+            ++closed;
+            f.loop.quit();
+        });
+        f.conn->connectEstablished();
+        io.blockSends = true;
+        f.conn->send(payload);
+
+        f.loop.queueInLoop([&] {
+            f.conn->shutdown();
+            const Timestamp started = Timestamp::now();
+            f.loop.runAt(addTime(started, 0.03), [&] {
+                io.shortSend = 3;
+                io.blockAfterShortSend = true;
+                io.blockSends = false;
+            });
+            f.loop.runAt(addTime(started, timeout + 0.005), [&] {
+                check(io.shortWriteTime.valid() && !f.conn->disconnected() && io.shutdowns == 0 && completed == 0,
+                      "output was closed or drained at the initial deadline");
+                passedInitialDeadline = true;
+                if (allowDrain) {
+                    io.blockSends = false;
+                    f.loop.runAt(addTime(io.shortWriteTime, timeout + 0.02), [&] {
+                        check(!f.conn->connected() && !f.conn->disconnected() && io.shutdowns == 1 && completed == 1,
+                              "drain deadline closed the read half after FIN or output did not drain");
+                        check(receiveUntilEof(f.pair.peer(), payload.size()) == payload,
+                              "graceful drain lost output before FIN");
+                        sendPeer(f.pair.peer(), reply);
+                        check(::shutdown(f.pair.peer(), SHUT_WR) == 0, "peer half-close failed");
+                    });
+                }
+            });
+        });
+        f.loop.runAfter(2.0, [] { check(false, "write drain test did not complete"); });
+        f.loop.loop();
+        check(closed == 1 && f.conn->disconnected(), "draining connection did not close exactly once");
+        if (allowDrain) {
+            check(received == reply && io.eofs == 1, "read half did not deliver data through peer EOF");
+        } else {
+            check(completed == 0 && io.shutdowns == 0, "renewed deadline did not abort the remaining output");
+            f.conn.reset();
+            check(receiveUntilEof(f.pair.peer(), 3) == payload.substr(0, 3),
+                  "stalled drain sent more than the allowed partial write");
+        }
+    }
+}
+
+void test_write_drain_timeout_configuration() {
+    for (bool disableAfterShutdown : {false, true}) {
+        Fixture f;
+        bool rejected = false;
+        try {
+            f.conn->setWriteDrainTimeout(-0.05);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "negative write drain timeout was accepted");
+        if (disableAfterShutdown)
+            f.conn->setWriteDrainTimeout(0.05);
+        f.conn->connectEstablished();
+        io.blockSends = true;
+        f.conn->send("pending");
+        const auto timersBefore = Timer::numCreated();
+        f.conn->shutdown();
+        if (disableAfterShutdown)
+            f.conn->setWriteDrainTimeout(0.0);
+        else
+            check(Timer::numCreated() == timersBefore, "default write drain timeout armed a timer");
+        f.loop.runAfter(0.08, [&] {
+            check(!f.conn->connected() && !f.conn->disconnected() && io.shutdowns == 0,
+                  "disabled write drain timeout interrupted the shutdown");
+            f.loop.quit();
+        });
+        f.loop.loop();
+    }
+}
+
 void test_callbacks_release_last_owner() {
     for (bool fromReadEvent : {false, true}) {
         Fixture f;
@@ -903,6 +1041,9 @@ int main() {
         {"force_close_with_delay_after_peer_eof", test_force_close_with_delay_after_peer_eof},
         {"force_close_with_delay_boundaries", test_force_close_with_delay_boundaries},
         {"cross_thread_force_close_with_delay", test_cross_thread_force_close_with_delay},
+        {"write_drain_timeout_after_peer_eof", test_write_drain_timeout_after_peer_eof},
+        {"write_drain_progress_and_half_close", test_write_drain_progress_and_half_close},
+        {"write_drain_timeout_configuration", test_write_drain_timeout_configuration},
         {"callbacks_release_last_owner", test_callbacks_release_last_owner},
         {"concurrent_close_keeps_terminal_state", test_concurrent_close_keeps_terminal_state},
     };

@@ -226,6 +226,9 @@ void test_configuration_and_startup() {
         bool invalid = false;
         try { server->setThreadNum(-1); } catch (const std::invalid_argument&) { invalid = true; }
         check(invalid, "negative worker count was accepted");
+        invalid = false;
+        try { server->setWriteDrainTimeout(-0.05); } catch (const std::invalid_argument&) { invalid = true; }
+        check(invalid, "negative write drain timeout was accepted");
         int initialized = 0;
         server->setThreadInitCallback([&](EventLoop* ioLoop) {
             check(ioLoop == &loop && loop.isInLoopTread(), "zero-thread initialization owner changed");
@@ -237,6 +240,7 @@ void test_configuration_and_startup() {
         expectLogicError([&] { server->start(); });
         expectLogicError([&] { server->setThreadNum(1); });
         expectLogicError([&] { server->setMessageCallback({}); });
+        expectLogicError([&] { server->setWriteDrainTimeout(0.05); });
         server.reset();
         check(closed(listener), "server destruction retained listening fd");
     }
@@ -255,6 +259,7 @@ void test_configuration_and_startup() {
         check(failed, "startup failure was not propagated");
         expectLogicError([&] { server->start(); });
         expectLogicError([&] { server->setThreadNum(0); });
+        expectLogicError([&] { server->setWriteDrainTimeout(0.05); });
         server.reset();
         check(closed(listener), "failed startup leaked listener");
     }
@@ -316,6 +321,44 @@ void test_echo_and_round_robin() {
         }
         if (workers == 2)
             check(assigned[0] != assigned[1], "both workers received the same loop");
+    }
+}
+
+void test_write_drain_timeout_on_accepted_connections() {
+    for (int workers : {0, 1}) {
+        EventLoop loop(-1);
+        auto server = makeServerInOtherTranslationUnit(&loop, TcpServer::Option::kNoReusePort);
+        constexpr double timeout = 0.05;
+        constexpr int bufferSize = 4096;
+        int down = 0, completed = 0;
+        Timestamp earliest;
+        server->setThreadNum(workers);
+        server->setWriteDrainTimeout(timeout);
+        server->setWriteCompleteCallback([&](const TcpConnectionPtr&) { ++completed; });
+        server->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+            check(conn->getLoop()->isInLoopTread() && (conn->getLoop() == &loop) == (workers == 0),
+                  "drain timeout connection was assigned to the wrong loop");
+            if (conn->connected()) {
+                check(::setsockopt(acceptedFd.load(), SOL_SOCKET, SO_SNDBUF, &bufferSize, sizeof bufferSize) == 0,
+                      "could not limit the accepted socket send buffer");
+                conn->send(std::string(2 * 1024 * 1024, 'd'));
+                earliest = addTime(Timestamp::now(), timeout);
+                conn->shutdown();
+            } else {
+                check(conn->disconnected() && earliest.valid() && !(Timestamp::now() < earliest) && completed == 0,
+                      "accepted connection did not close after write stalled");
+                ++down;
+                loop.queueInLoop([&] { loop.quit(); });
+            }
+        });
+        server->start();
+        auto client = connectClient(listenerFd.load());
+        check(::setsockopt(client->fd(), SOL_SOCKET, SO_RCVBUF, &bufferSize, sizeof bufferSize) == 0,
+              "could not limit the client receive buffer");
+        loop.runAfter(2.0, [] { check(false, "TcpServer did not apply the drain timeout to the connection"); });
+        loop.loop();
+        server.reset();
+        check(down == 1 && completed == 0, "server drain timeout delivered incorrect callbacks");
     }
 }
 
@@ -547,6 +590,7 @@ int main() {
     const struct { const char* name; void (*run)(); } tests[] = {
         {"configuration_and_startup", test_configuration_and_startup},
         {"echo_and_round_robin", test_echo_and_round_robin},
+        {"write_drain_timeout_on_accepted_connections", test_write_drain_timeout_on_accepted_connections},
         {"optional_callbacks_and_discarded_messages", test_optional_callbacks_and_discarded_messages},
         {"active_connections_on_destruction", test_active_connections_on_destruction},
         {"late_close_notification", test_late_close_notification_after_server_destruction},
