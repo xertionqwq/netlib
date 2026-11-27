@@ -162,17 +162,27 @@ std::string receive(int fd, size_t length, bool untilEof = false) {
 void testOptions() {
     const char* defaults[]{"echo_server"};
     const auto options = parseEchoOptions(1, defaults);
-    check(options.port == 12300 && options.threads == 3 && !options.help, "defaults changed");
+    check(options.port == 12300 && options.threads == 3 && options.stopTimeout == 0.5 && !options.help,
+          "defaults changed");
     const char* custom[]{"echo_server", "--port", "0", "--threads", "0", "--help"};
     const auto configured = parseEchoOptions(6, custom);
     check(configured.port == 0 && configured.threads == 0 && configured.help,
           "ephemeral port, zero workers, or help was rejected");
+    for (const auto& value : {std::pair<const char*, double>{"0", 0.0}, {"0.5", 0.5}, {"2", 2.0}}) {
+        const char* args[]{"echo_server", "--stop-timeout", value.first};
+        check(parseEchoOptions(3, args).stopTimeout == value.second, "valid stop timeout was rejected");
+    }
     for (const auto& args : std::vector<std::vector<const char*>>{
              {"echo_server", "--port"}, {"echo_server", "--threads"},
              {"echo_server", "--unknown"}, {"echo_server", "--port", "65536"},
              {"echo_server", "--port", "-1"}, {"echo_server", "--threads", "-1"},
              {"echo_server", "--threads", "2147483648"}, {"echo_server", "--port", "12x"},
-             {"echo_server", "--port", ""}, {"echo_server", "--threads", "+1"}}) {
+             {"echo_server", "--port", ""}, {"echo_server", "--threads", "+1"},
+             {"echo_server", "--stop-timeout"}, {"echo_server", "--stop-timeout", ""},
+             {"echo_server", "--stop-timeout", "-0.5"}, {"echo_server", "--stop-timeout", "nan"},
+             {"echo_server", "--stop-timeout", "inf"}, {"echo_server", "--stop-timeout", "+0.5"},
+             {"echo_server", "--stop-timeout", " 0.5"}, {"echo_server", "--stop-timeout", "0.5s"},
+             {"echo_server", "--stop-timeout", "0.5 "}, {"echo_server", "--stop-timeout", "1e300"}}) {
         bool rejected = false;
         try { parseEchoOptions(static_cast<int>(args.size()), args.data()); }
         catch (const std::invalid_argument&) { rejected = true; }
@@ -204,6 +214,31 @@ void testSignalSetupFailure() {
     check(countEntries("/proc/self/fd") == fds, "failed setup leaked resources");
 }
 
+void testSignalCallbacks() {
+    for (bool explicitEmpty : {false, true}) {
+        EventLoop loop(-1);
+        SignalStop signals(&loop);
+        if (explicitEmpty)
+            signals.setCallback({});
+        check(::kill(::getpid(), SIGTERM) == 0, "could not request default signal stop");
+        loop.runAfter(2.0, [] { check(false, "default signal callback did not quit"); });
+        loop.loop();
+    }
+    EventLoop loop(-1);
+    SignalStop signals(&loop);
+    int calls = 0;
+    signals.setCallback([&] {
+        check(loop.isInLoopTread(), "signal callback ran outside its loop");
+        if (++calls == 2)
+            loop.quit();
+    });
+    check(::kill(::getpid(), SIGINT) == 0 && ::kill(::getpid(), SIGTERM) == 0,
+          "could not queue two distinct signal records");
+    loop.runAfter(2.0, [] { check(false, "signal callback missed a record"); });
+    loop.loop();
+    check(calls == 2, "signal callback ran more than once per record");
+}
+
 struct ReadyBuffer : std::stringbuf {
     int flushes = 0;
     int sync() override { ++flushes; return std::stringbuf::sync(); }
@@ -222,6 +257,7 @@ void testEchoAndStop(int workers, int stopSignal) {
         check((::fcntl(signalFd, F_GETFL) & O_NONBLOCK) != 0 &&
               (::fcntl(signalFd, F_GETFD) & FD_CLOEXEC) != 0, "signalfd flags missing");
         EchoServer server(&loop, InetAddress("127.0.0.1", 0), "echo-support-test", workers);
+        server.stopOnSignal(stop, 2.0);
         server.start();
         ReadyBuffer buffer;
         std::ostream output(&buffer);
@@ -261,11 +297,22 @@ void testEchoAndStop(int workers, int stopSignal) {
                       "slow-reader half-close truncated binary echo");
                 sendAll(active->fd(), text);
                 check(receive(active->fd(), text.size()) == text, "server stopped accepting messages");
+                auto pending = connectClient(address);
+                sendAll(pending->fd(), payload);
+                const auto pendingDeadline = std::chrono::steady_clock::now() + 3s;
+                while ((inputBytes != payload.size() || sawEof) &&
+                       std::chrono::steady_clock::now() < pendingDeadline)
+                    std::this_thread::sleep_for(1ms);
+                check(inputBytes == payload.size() && outputBytes < payload.size() && !sawEof &&
+                      (shortWrites > 0 || wouldBlock > 0), "signal stop did not start with buffered echo output");
                 check(::kill(::getpid(), stopSignal) == 0, "could not request active stop");
                 check(receive(active->fd(), 0, true).empty(), "active connection was not cleaned up");
+                active.reset();
+                check(receive(pending->fd(), payload.size(), true) == payload,
+                      "first signal truncated pending echo output");
             });
         }
-        loop.loop(); // 信号只请求退出；在作用域结束时按顺序析构 Server、SignalStop、loop。
+        loop.loop(); // 停机完成后退出，在事件分发之外按顺序析构 Server、SignalStop、loop。
     }
     if (client.joinable())
         client.join();
@@ -286,6 +333,7 @@ int main() {
     Logger::setLevel(LogLevel::ERROR);
     testOptions();
     testSignalSetupFailure();
+    testSignalCallbacks();
     for (int workers : {0, 1, 3}) {
         testEchoAndStop(workers, SIGINT);
         testEchoAndStop(workers, SIGTERM);

@@ -93,12 +93,13 @@ nc 127.0.0.1 12300
 
 输入文本并换行，服务器会持续回显收到的字节。中文验证也使用 nc 或普通 TCP 客户端；Telnet 的控制字符与协议处理可能改变发送内容。
 
-在服务端终端按 Ctrl+C，程序清理连接与工作线程后输出 `STOPPED` 并退出。信号停止不保证活动连接的待发数据排空。
+第一次按 Ctrl+C 或发送 `SIGTERM` 时，服务端关闭监听端口，并在 `--stop-timeout` 期限内排空已缓冲的回声。存量连接全部断开，或到期强关剩余连接后，程序输出 `STOPPED` 并退出。等待期间再次发送 `SIGINT` 或 `SIGTERM` 会立即进入强制清理。
 
 可用参数：
 
 - `--port N`：监听端口，默认 12300；传入 0 由系统分配临时端口，实际地址在 READY 中输出。
 - `--threads N`：工作线程数，默认 3；传入 0 使用主循环处理 I/O。
+- `--stop-timeout seconds`：首次信号后的停机等待上限，默认 `0.5` 秒。接受定时器可表示的非负有限秒数，`0` 直接强关。
 - `--help`：查看帮助。
 
 示例入口见 [echo_server.cpp](examples/echo_server.cpp)，回声回调与信号停止支持见 [echo_server.h](examples/echo_server.h)。示例在入口设置 WARN 日志级别，日志写入 stderr，READY/STOPPED 写入 stdout。

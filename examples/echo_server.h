@@ -3,13 +3,17 @@
 
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <system_error>
 #include <sys/signalfd.h>
+#include <utility>
 
 #include "netlib/tcpServer.h"
 
@@ -19,6 +23,7 @@ namespace netlib::example {
 struct EchoOptions {
     uint16_t port = 12300;
     int threads = 3;
+    double stopTimeout = 0.5;
     bool help = false;
 };
 
@@ -30,11 +35,22 @@ inline EchoOptions parseEchoOptions(int argc, const char* const argv[]) {
             options.help = true;
             continue;
         }
-        if (option != "--port" && option != "--threads")
+        if (option != "--port" && option != "--threads" && option != "--stop-timeout")
             throw std::invalid_argument("unknown option: " + option);
         if (++i == argc)
             throw std::invalid_argument("missing value for " + option);
         const std::string text(argv[i]);
+        if (option == "--stop-timeout") {
+            double seconds = 0.0;
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), seconds);
+            // timerfd 使用有符号纳秒计时，拒绝无法表示的秒数。
+            constexpr double maximum = std::numeric_limits<int64_t>::max() / 1'000'000'000;
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                !std::isfinite(seconds) || seconds < 0.0 || seconds > maximum)
+                throw std::invalid_argument("invalid value for " + option + ": " + text);
+            options.stopTimeout = seconds;
+            continue;
+        }
         int value = 0;
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
         const int maximum = option == "--port" ? 65535 : INT_MAX;
@@ -50,9 +66,11 @@ inline EchoOptions parseEchoOptions(int argc, const char* const argv[]) {
 }
 
 inline void printEchoUsage(std::ostream& output) {
-    output << "Usage: echo_server [--port 0..65535] [--threads N] [--help]\n"
-           << "Defaults: port 12300, threads 3; port 0 selects an ephemeral port.\n"
-           << "SIGINT/SIGTERM stops the event loop and cleans up connections.\n";
+    output << "Usage: echo_server [--port 0..65535] [--threads N] [--stop-timeout seconds] [--help]\n"
+           << "Defaults: port 12300, threads 3, stop timeout 0.5 seconds.\n"
+           << "Port 0 selects an ephemeral port. A stop timeout of 0 forces immediate cleanup.\n"
+           << "The first SIGINT/SIGTERM closes the listener and gives pending echoes time to drain.\n"
+           << "A second SIGINT/SIGTERM forces immediate shutdown.\n";
 }
 
 // 必须在创建工作线程之前阻塞信号，确保工作线程继承屏蔽字。
@@ -81,6 +99,8 @@ private:
 // 在所属线程构造、析构；必须比全部工作线程存活更久，在事件分发之外析构。
 class SignalStop : private Noncopyable {
 public:
+    using SignalCallback = std::function<void()>;
+
     explicit SignalStop(EventLoop* loop)
         : loop_(checkLoopInThread(loop)), fd_(createFd(mask_.mask())), channel_(loop_, fd_) {
         try {
@@ -92,7 +112,10 @@ public:
                         count = ::read(fd_, &signal, sizeof signal);
                     } while (count < 0 && errno == EINTR);
                     if (count == static_cast<ssize_t>(sizeof signal)) {
-                        loop_->quit();
+                        if (callback_)
+                            callback_();
+                        else
+                            loop_->quit();
                         continue; // 消费同批待处理的停止信号，再返回事件循环。
                     }
                     if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -115,6 +138,10 @@ public:
         channel_.remove();
         ::close(fd_);
     }
+    void setCallback(SignalCallback cb) {
+        loop_->assertInLoopThread();
+        callback_ = std::move(cb);
+    }
 private:
     static int createFd(const sigset_t& mask) {
         const int fd = ::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
@@ -128,6 +155,7 @@ private:
     StopSignalMask mask_;
     const int fd_;
     Channel channel_;
+    SignalCallback callback_;
 };
 
 class EchoServer {
@@ -146,6 +174,22 @@ public:
         server_.setThreadNum(threads);
     }
     void start() { server_.start(); }
+    void stop(double seconds, TcpServer::StopCallback cb = {}) {
+        server_.stop(seconds, std::move(cb));
+    }
+    // 两者共用 baseLoop，运行信号回调时 EchoServer 必须存活。
+    void stopOnSignal(SignalStop& signals, double seconds) {
+        EventLoop* loop = server_.getLoop();
+        loop->assertInLoopThread();
+        signals.setCallback([this, loop, seconds, stopping = false]() mutable {
+            if (stopping) {
+                loop->quit();
+                return;
+            }
+            stopping = true;
+            stop(seconds, [loop] { loop->quit(); });
+        });
+    }
     InetAddress listenAddress() const { return server_.listenAddress(); }
     void printReady(std::ostream& output) const {
         output << "READY " << listenAddress().toIpPort() << std::endl;

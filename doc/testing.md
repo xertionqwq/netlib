@@ -52,24 +52,24 @@ Timer 专项覆盖 Timestamp 的微秒存储、亚秒差值与加减、64 位格
 
 ```sh
 build/echo_server --help
-build/echo_server --port 0 --threads 3
+build/echo_server --port 0 --threads 3 --stop-timeout 0.5
 scripts/test.sh -R '^test_(tcpconnection|tcpserver|echo_support)(_ndebug)?$'
 scripts/test.sh -R '^test_echo_process$'
 ```
 
-示例默认端口 12300、工作线程 3；`--threads 0` 使用主循环，`--port 0` 请求临时端口。监听与工作线程就绪后，stdout 刷新 `READY 0.0.0.0:<实际端口>`；用另一个终端的 nc 连接 127.0.0.1 和该端口。日志写入 stderr，`--help` 返回 0，参数错误返回 2。
+示例默认端口 12300、工作线程 3、停机等待上限 `0.5` 秒。`--threads 0` 使用主循环，`--port 0` 请求临时端口。`--stop-timeout` 接受定时器可表示的非负有限秒数。监听与工作线程就绪后，stdout 刷新 `READY 0.0.0.0:<实际端口>`，以 nc 连接 127.0.0.1 和该端口。日志写入 stderr，`--help` 返回 0，参数错误返回 2。
 
-Ctrl+C 或 SIGTERM 经 signalfd 请求退出主循环，在事件分发之外清理资源，最后刷新 `STOPPED` 并返回 0。信号停止进入 Server 强制析构，不保证活动连接的待发输出排空；正常对端 EOF 则排空已有输出后发送 FIN。完整约定见 [design.md](design.md)。
+首个 `SIGINT` 或 `SIGTERM` 由 signalfd 转为 `TcpServer::stop()` 请求。监听端口随即关闭，存量连接在 `--stop-timeout` 期限内排空已缓冲的回声并发送 FIN，到期则强关剩余连接。`--stop-timeout 0` 直接强关。等待期间收到第二个停止信号会请求退出主循环，在事件分发之外同步强制清理。两条退出路径均在清理后刷新 `STOPPED` 并返回 0。完整约定见 [design.md](design.md)。
 
 示例按字节回显；中文验证使用普通 TCP 客户端或 nc。Telnet 的本地控制字符和协议处理可能改变发送字节，本机普通模式及 `-8` 都曾复现中文异常。
 
 | 专项 | 覆盖重点 |
 |---|---|
 | [TcpConnection](../tests/test_tcpconnection.cpp)，含 NDEBUG 与 peer 翻译单元 | 缓冲收发、错误与关闭；EOF 排空、本端先 shutdown、FIN 去重、拒绝新发送及 forceClose/EPIPE 中止 |
-| [echo 支持测试](../tests/test_echo_support.cpp)，含 NDEBUG | 复用示例类；0/1/3 工作线程、中文持续回声、4 MiB 慢读半关闭、READY 刷新、信号停止、fd/线程与信号屏蔽字恢复、初始化失败清理 |
-| [正式程序子进程测试](../tests/test_echo_process.cpp) | 实际 main、帮助与非法参数、实际线程数、连续中文/二进制/分批回声、2 MiB 双向收发、8 客户端并发、8 MiB 慢读半关闭、信号退出及 waitpid 回收 |
+| [echo 支持测试](../tests/test_echo_support.cpp)，含 NDEBUG | 复用示例类，覆盖 0/1/3 工作线程、中文持续回声、4 MiB 慢读半关闭和首次信号排空、信号逐条回调、READY 刷新、资源与信号屏蔽字恢复、初始化失败清理 |
+| [正式程序子进程测试](../tests/test_echo_process.cpp) | 实际 main、帮助与非法参数、实际线程数、连续中文和二进制分批回声、2 MiB 双向收发、8 客户端并发、8 MiB 慢读半关闭、首个信号排空和第二个信号强退、STOPPED 与 waitpid 回收 |
 
-支持测试限制真实内核发送缓冲，确认短写或 EAGAIN、完整输入和 EOF 及输出积压后再读回声。子进程驱动通过 posix_spawn 启动正式 echo_server，不包装服务端系统调用；使用临时端口，等待 READY，检查 SIGINT 空闲退出与 SIGTERM 活动连接清理、STOPPED、返回码和客户端 EOF。
+支持测试限制真实内核发送缓冲，用短写或 EAGAIN 和收发计数确认待发输出。子进程驱动通过 posix_spawn 启动正式 echo_server，使用实际 TCP 队列确认请求已读入且回声仍有积压，再发首个信号，探测监听端口拒接后读取完整回声及 EOF。二次信号专项持有活动连接，等监听端口拒接后再次发送同种信号，并验证进程提前退出。
 
 子进程测试只在测试与示例同时启用时登记，构建依赖及可执行路径由 CMake 传递。启动与退出各限 3 秒，每组收发限 6 秒，共享 20 秒总期限，CTest 外层限 30 秒。等待期间同步消费输出，stdout 限 8 KiB，stderr 仅保留末尾 64 KiB；失败报告场景和输出尾部，先 SIGTERM 等待最多 500 毫秒，再按需 SIGKILL 并 waitpid。驱动仅操作自己持有的子进程。
 

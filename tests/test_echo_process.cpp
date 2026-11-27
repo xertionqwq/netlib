@@ -7,14 +7,19 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <dirent.h>
 #include <exception>
 #include <fcntl.h>
+#include <fstream>
 #include <iostream>
+#include <linux/sockios.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <system_error>
@@ -318,6 +323,23 @@ short waitSocket(ChildProcess& child, int fd, short events, Time until, bool all
             return sockets[0].revents;
     }
 }
+int connectError(ChildProcess& child, int fd, uint16_t port, Time until) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    address.sin_port = ::htons(port);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0)
+        return 0;
+    if (errno != EINPROGRESS)
+        return errno;
+    waitSocket(child, fd, POLLOUT, until);
+    int error = 0;
+    socklen_t length = sizeof error;
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0)
+        checkError(errno, "client SO_ERROR");
+    return error;
+}
+
 Fd connectClient(ChildProcess& child, uint16_t port) {
     Fd socket(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (socket.get() < 0)
@@ -325,20 +347,26 @@ Fd connectClient(ChildProcess& child, uint16_t port) {
     const int buffer = 65536;
     if (::setsockopt(socket.get(), SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer) < 0)
         checkError(errno, "client receive buffer");
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
-    address.sin_port = ::htons(port);
-    if (::connect(socket.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address) < 0) {
-        check(errno == EINPROGRESS, "client connect failed: " + std::to_string(errno));
-        waitSocket(child, socket.get(), POLLOUT, deadlineAfter(3s));
-        int error = 0;
-        socklen_t length = sizeof error;
-        if (::getsockopt(socket.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0)
-            checkError(errno, "client SO_ERROR");
-        checkError(error, "client connect");
-    }
+    checkError(connectError(child, socket.get(), port, deadlineAfter(3s)), "client connect");
     return socket;
+}
+
+void waitListenerClosed(ChildProcess& child, uint16_t port) {
+    const Time until = deadlineAfter(1s);
+    for (;;) {
+        child.requireAlive();
+        {
+            Fd probe(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+            if (probe.get() < 0)
+                checkError(errno, "listener probe socket");
+            const int error = connectError(child, probe.get(), port, until);
+            if (error == ECONNREFUSED)
+                return;
+            checkError(error, "listener probe connect");
+        }
+        std::vector<pollfd> none;
+        child.poll(none, until);
+    }
 }
 
 struct Exchange {
@@ -353,10 +381,11 @@ struct Exchange {
     }
 };
 
-void exchange(ChildProcess& child, std::vector<Exchange> requests) {
+void exchange(ChildProcess& child, std::vector<Exchange> requests, bool allowExit = false) {
     const Time until = deadlineAfter(6s);
     while (std::any_of(requests.begin(), requests.end(), [](const auto& r) { return !r.complete(); })) {
-        child.requireAlive();
+        if (!allowExit)
+            child.requireAlive();
         std::vector<pollfd> sockets;
         for (auto& request : requests) {
             if (request.halfClose_ && !request.finSent_ && request.sent_ == request.bytes_.size()) {
@@ -435,9 +464,21 @@ void testCommandLine(const std::string& executable) {
         check(child.output().find("Usage: echo_server") != std::string::npos &&
               child.output().find("READY") == std::string::npos && child.errors().empty(),
               "help did not exit without starting the server");
+        check(child.output().find("--stop-timeout") != std::string::npos &&
+              child.output().find("0.5 seconds") != std::string::npos,
+              "help omitted the stop timeout and its default");
+    }
+    for (const char* seconds : {"0", "0.5", "2"}) {
+        ChildProcess child(executable, {"--stop-timeout", seconds, "--help"});
+        child.waitExit(0);
+        check(child.errors().empty() && child.output().find("READY") == std::string::npos,
+              "valid stop timeout was rejected or started the server with --help");
     }
     for (const auto& arguments : std::vector<std::vector<std::string>>{
-             {"--port"}, {"--port", "65536"}, {"--threads", "-1"}, {"--unknown"}}) {
+             {"--port"}, {"--port", "65536"}, {"--threads", "-1"}, {"--unknown"},
+             {"--stop-timeout"}, {"--stop-timeout", ""}, {"--stop-timeout", "-0.1"},
+             {"--stop-timeout", "nan"}, {"--stop-timeout", "inf"}, {"--stop-timeout", "+0.5"},
+             {"--stop-timeout", " 0.5"}, {"--stop-timeout", "0.5s"}, {"--stop-timeout", "1e300"}}) {
         ChildProcess child(executable, arguments);
         child.waitExit(2);
         check(child.output().empty() && child.errors().find("Usage: echo_server") != std::string::npos,
@@ -485,6 +526,102 @@ void testServer(const std::string& executable, int workers, int stopSignal) {
     }
     std::cout << "[PASS] " << currentCase << '\n';
 }
+
+std::string loopbackEndpoint(uint16_t port) {
+    char endpoint[16];
+    std::snprintf(endpoint, sizeof endpoint, "%08X:%04X",
+                  static_cast<unsigned>(::htonl(INADDR_LOOPBACK)), static_cast<unsigned>(port));
+    return endpoint;
+}
+
+void waitForBufferedEcho(ChildProcess& child, int fd, uint16_t port, size_t length) {
+    sockaddr_in address{};
+    socklen_t addressLength = sizeof address;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &addressLength) < 0)
+        checkError(errno, "client address");
+    const auto serverEndpoint = loopbackEndpoint(port);
+    const auto clientEndpoint = loopbackEndpoint(::ntohs(address.sin_port));
+    const Time until = deadlineAfter(3s);
+    for (;;) {
+        child.requireAlive();
+        int unacknowledged = 0;
+        if (::ioctl(fd, SIOCOUTQ, &unacknowledged) < 0)
+            checkError(errno, "client send queue");
+        if (unacknowledged == 0) {
+            // 等所有请求字节被确认且服务端已从内核读出，再等待信号停机。
+            std::ifstream tcp("/proc/self/net/tcp");
+            check(tcp.is_open(), "cannot inspect TCP socket queues");
+            for (std::string line; std::getline(tcp, line);) {
+                std::istringstream row(line);
+                std::string index, local, remote, state, queues;
+                if (!(row >> index >> local >> remote >> state >> queues) ||
+                    local != serverEndpoint || remote != clientEndpoint || state != "01")
+                    continue;
+                const size_t separator = queues.find(':');
+                check(separator != std::string::npos, "invalid TCP queue fields");
+                const auto queuedInput = std::stoul(queues.substr(separator + 1), nullptr, 16);
+                if (queuedInput != 0)
+                    break;
+                const auto queuedOutput = std::stoul(queues.substr(0, separator), nullptr, 16);
+                int readable = 0;
+                if (::ioctl(fd, FIONREAD, &readable) < 0)
+                    checkError(errno, "client receive queue");
+                // 客户端尚未读过回声。内核两端合计不足整段，说明还有数据未交给内核。
+                check(readable > 0 && queuedOutput + static_cast<size_t>(readable) < length,
+                      "test did not leave output buffered by the server");
+                return;
+            }
+        }
+        std::vector<pollfd> none;
+        child.poll(none, until);
+    }
+}
+
+void testFirstSignalDrains(const std::string& executable) {
+    currentCase = "first signal drains buffered echo";
+    ChildProcess child(executable, {"--port", "0", "--threads", "1", "--stop-timeout", "2"});
+    const uint16_t port = child.waitReady();
+    auto client = connectClient(child, port);
+    Exchange pending{client.get(), pattern(8 * 1024 * 1024), true};
+    const Time until = deadlineAfter(6s);
+    while (pending.sent_ < pending.bytes_.size()) {
+        waitSocket(child, client.get(), POLLOUT, until);
+        const ssize_t count = ::send(client.get(), pending.bytes_.data() + pending.sent_,
+                                     pending.bytes_.size() - pending.sent_, MSG_NOSIGNAL);
+        if (count > 0)
+            pending.sent_ += static_cast<size_t>(count);
+        else if (count == 0 || !retryIo())
+            throw std::runtime_error("client send failed while buffering echo");
+    }
+    waitForBufferedEcho(child, client.get(), port, pending.bytes_.size());
+    child.signal(SIGTERM);
+    waitListenerClosed(child, port);
+    child.requireAlive();
+    std::vector<Exchange> requests;
+    requests.push_back(std::move(pending));
+    exchange(child, std::move(requests), /* allowExit = */ true);
+    child.waitExit(0);
+    child.checkStopped();
+    std::cout << "[PASS] " << currentCase << '\n';
+}
+
+void testSecondSignalForcesExit(const std::string& executable) {
+    currentCase = "second signal forces prompt exit";
+    ChildProcess child(executable, {"--port", "0", "--threads", "3", "--stop-timeout", "5.0"});
+    const uint16_t port = child.waitReady();
+    auto active = connectClient(child, port);
+    exchange(child, {{active.get(), "active before stopping"}});
+    const Time firstSignal = Clock::now();
+    child.signal(SIGTERM);
+    waitListenerClosed(child, port);
+    expectEof(child, active.get());
+    child.requireAlive(); // 客户端仍可写，第一阶段正在等待对端 EOF。
+    child.signal(SIGTERM);
+    child.waitExit(0);
+    check(Clock::now() - firstSignal < 3s, "second signal waited for the five-second deadline");
+    child.checkStopped();
+    std::cout << "[PASS] " << currentCase << '\n';
+}
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -499,6 +636,8 @@ int main(int argc, char* argv[]) {
             testServer(argv[1], workers, SIGINT);
             testServer(argv[1], workers, SIGTERM);
         }
+        testFirstSignalDrains(argv[1]);
+        testSecondSignalForcesExit(argv[1]);
         std::cout << "test_echo_process: all passed\n";
     } catch (const std::exception& error) {
         std::cerr << "[FAIL] " << currentCase << ": " << error.what() << '\n';

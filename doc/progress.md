@@ -28,7 +28,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | Acceptor | 最小实现 | 监听与接入、fd 交接、EMFILE 预留 fd 快速恢复及 EMFILE/ENFILE 冷却恢复 |
 | TcpConnection | 最小实现 | 缓冲读写、跨线程发送、EOF 后输出排空、可选排空写停滞超时、半关闭、强制关闭与延迟强制关闭 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
-| EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY 通知和信号停止 |
+| EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
 | 构建与验证 | 已接通 | CMake 安装导出、日常回归和独立使用方安装验证 |
 | Timer / TimerQueue | 最小实现 | 支持单次和重复任务、基于 timerfd 的事件分发及通过 TimerId 取消，已接入 EventLoop |
 | Fiber / Scheduler | 已有学习原型 | 尚未与 Reactor 整合，跨翻译单元和 NDEBUG 适配待审查 |
@@ -47,6 +47,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 ## 已知限制与待办
 
 - TcpServer 支持异步 `stop()`。应用通过单连接停机回调安排协议收尾，并选择是否设置总死线。析构仍按强制清理处理。
+- 回声示例首次收到停止信号后关闭监听，并在 `--stop-timeout` 期限内排空已有回声，默认 `0.5` 秒。再次收到停止信号时立即进入强制清理。
 - 连接空闲超时和协议心跳由上层协议或应用负责。应用可通过 `forceCloseWithDelay()` 为连接设置兜底关闭期限。
 - 当前仅支持 IPv4，默认 Poller 工厂仅提供 epoll 后端。
 - 公网小包吞吐平台的具体限制位置尚未定位；原始压测产物与临时客户端位于仓库外，独立服务端极限及同地域客户端对照尚未验证。
@@ -60,6 +61,11 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-26 回声示例两段式信号停机验证
+
+- `./scripts/test.sh -j 4` 全量回归 35/35 通过，含 NDEBUG 专项。回声支持测试的两个版本及正式子进程测试各连续通过 5 次。覆盖 `--stop-timeout` 参数、首个信号后拒接与完整排空 8 MiB 回声，以及确认监听关闭后二次信号提前退出。
+- `./scripts/test_install.sh -j 4` 两种布局迁移后的四组 Debug/Release 独立使用方验证通过。
 
 2026-11-26 TcpServer 异步停机验证
 

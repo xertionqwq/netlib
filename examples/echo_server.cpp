@@ -22,6 +22,7 @@ int main(int argc, char* argv[]) {
             EventLoop loop;
             SignalStop stop(&loop); // 先屏蔽信号，再创建 TcpServer 工作线程。
             EchoServer server(&loop, InetAddress(options.port), "EchoServer-01", options.threads);
+            server.stopOnSignal(stop, options.stopTimeout);
             server.start();
             server.printReady(std::cout); // 已完成监听及工作线程初始化，立即刷新。
             loop.loop();
