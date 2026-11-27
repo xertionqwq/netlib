@@ -1,6 +1,6 @@
 # 项目进度
 
-更新日期：2026-11-26。
+更新日期：2026-11-27。
 
 ## 当前状态
 
@@ -24,8 +24,9 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | EventLoopThreadPool | 最小实现 | 工作循环管理、零线程回退、轮询分配和启动失败清理 |
 | Buffer | 最小实现 | 读写索引、自追加、容量检查及 fd 读写 |
 | InetAddress | 已有实现 | IPv4 地址封装 |
-| Socket | 最小实现 | 独占 fd、绑定接入、地址查询、写端关闭和常用选项 |
+| Socket | 最小实现 | 独占 fd、绑定接入、本端及对端地址查询、自连接检查、写端关闭和常用选项 |
 | Acceptor | 最小实现 | 监听与接入、fd 交接、EMFILE 预留 fd 快速恢复及 EMFILE/ENFILE 冷却恢复 |
+| Connector | 最小实现 | IPv4 非阻塞拨号、fd 交接、退避重试、跨线程启停及所属 loop 重拨 |
 | TcpConnection | 最小实现 | 缓冲读写、跨线程发送、EOF 后输出排空、可选排空写停滞超时、半关闭、强制关闭与延迟强制关闭 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
@@ -49,6 +50,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 - TcpServer 支持异步 `stop()`。应用通过单连接停机回调安排协议收尾，并选择是否设置总死线。析构仍按强制清理处理。
 - 回声示例首次收到停止信号后关闭监听，并在 `--stop-timeout` 期限内排空已有回声，默认 `0.5` 秒。再次收到停止信号时立即进入强制清理。
 - 连接空闲超时和协议心跳由上层协议或应用负责。应用可通过 `forceCloseWithDelay()` 为连接设置兜底关闭期限。
+- 客户端已完成 `Connector` 阶段。`TcpClient` 待实现，现阶段由应用接管拨号成功的 fd。
 - 当前仅支持 IPv4，默认 Poller 工厂仅提供 epoll 后端。
 - 公网小包吞吐平台的具体限制位置尚未定位；原始压测产物与临时客户端位于仓库外，独立服务端极限及同地域客户端对照尚未验证。
 
@@ -61,6 +63,12 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-27 Connector 与 Socket 客户端第一阶段验证
+
+- `./scripts/test.sh -j 4` 全量回归 37/37 通过，新增两个 Connector 多翻译单元测试，覆盖常规和 NDEBUG、回环拨号与 fd 交接、退避恢复、同批事件停机及析构。Socket 专项新增对端地址、自连接和异常错误码验证。
+- `./scripts/test_install.sh -j 4` 确认 `connector.h` 安装到两种布局，迁移后的四组 Debug/Release 独立使用方均通过。
+- Connector 的 NDEBUG 多翻译单元专项通过 Clang ASan/UBSan 检查。
 
 2026-11-26 回声示例两段式信号停机验证
 

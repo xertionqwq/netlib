@@ -95,6 +95,16 @@ if(NETLIB_BUILD_TESTS)
     endforeach()
     target_compile_definitions(test_socket_ndebug PRIVATE NDEBUG)
 
+    foreach(connector_target IN ITEMS test_connector test_connector_ndebug)
+        add_executable(${connector_target} tests/test_connector.cpp tests/test_connector_peer.cpp)
+        target_link_libraries(${connector_target} PRIVATE netlib)
+        target_link_options(${connector_target} PRIVATE "-Wl,--wrap=socket" "-Wl,--wrap=connect"
+            "-Wl,--wrap=getpeername" "-Wl,--wrap=epoll_wait")
+        add_test(NAME ${connector_target} COMMAND ${connector_target})
+        set_tests_properties(${connector_target} PROPERTIES TIMEOUT 20)
+    endforeach()
+    target_compile_definitions(test_connector_ndebug PRIVATE NDEBUG)
+
     foreach(acceptor_target IN ITEMS test_acceptor test_acceptor_ndebug)
         add_executable(${acceptor_target} tests/test_acceptor.cpp tests/test_acceptor_peer.cpp)
         target_link_libraries(${acceptor_target} PRIVATE netlib)

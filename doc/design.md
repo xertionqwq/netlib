@@ -61,7 +61,8 @@
 
 - Socket 独占传入的非负 fd，析构统一 close；外部不能再次关闭。已有 fd 的 NONBLOCK/CLOEXEC 标志由创建方设置。
 - Socket::adopt 在构造 Socket 前的分配失败路径也回收 fd。将裸 fd 直接交给 `make_shared<TcpConnection>` 时，连接构造之前的分配失败仍由调用方负责；接入路径推荐先 adopt，再移动 Socket 所有权，TcpServer 已采用此方式。
-- getLocalAddr 零初始化地址，getsockname 失败时抛带原始 errno 与 fd 上下文的 std::system_error。绑定与监听失败记录原始错误后 FATAL 终止；写端关闭与选项设置保持 void，失败记日志而不抛异常，选项值使用 int。
+- `getLocalAddr` 和 `getPeerAddr` 分别通过 `getsockname` 和 `getpeername` 查询地址。失败时抛带原始 errno 与 fd 上下文的 `std::system_error`。`isSelfConnect` 在两端均为 IPv4 且地址和端口均相同时返回 true，地址查询错误向调用者传播。
+- 绑定与监听失败记录原始错误后 FATAL 终止；写端关闭与选项设置保持 void，失败记日志而不抛异常，选项值使用 int。
 - Socket::accept 要求非空地址指针，成功返回 NONBLOCK/CLOEXEC fd；失败返回 -1、保留 errno，不修改对端地址。shutdownWrite 仅关闭内核写端，用户态缓冲排空由连接层组织。
 - Acceptor 在所属线程检查 loop 后创建、配置并绑定监听 socket，reuseport 默认 false。构造不监听、不注册读事件；配置、监听、查询与析构同样要求所属线程，loop 必须比 Acceptor 存活更久，回调期间不能销毁 Acceptor。
 - listen 在内核监听与 Channel 注册均成功后置位，重复调用直接返回；注册失败可重试或销毁，此时内核 socket 可能已监听。
@@ -72,6 +73,17 @@
 - 调用新连接回调时转交 fd 所有权，回调负责接管及异常清理；对端地址引用仅在本次调用有效。Acceptor 不在回调抛异常后无条件 close，未设置回调时直接关闭 fd。
 - 析构时先标记并取消冷却恢复任务，再禁用和移除监听 Channel，随后释放预留 fd，监听 fd 由 Socket 关闭。已取入定时批次的恢复回调通过取消标记跳过对已销毁 Acceptor 的访问。
 - listenAddress 在所属监听 loop（Server 的 baseLoop）线程查询实际绑定地址，支持端口 0；TcpServer::ipPort 保留构造配置字符串。
+
+## Connector
+
+源码见 [connector.h](../include/netlib/connector.h)。
+
+- `Connector` 可在任意线程构造，要求 EventLoop 非空且比 Connector 存活更久。使用 `ConnectorPtr` 管理实例后再调用控制接口。在首次 `start()` 或 `restart()` 前串行配置新连接回调，之后在所属 loop 线程配置。`serverAddress()` 返回构造时保存的地址引用。
+- `start()` 通过 `runInLoop()` 发起拨号，`stop()` 立即清除拨号意愿并把清理排入所属 loop。两个接口均支持跨线程。停机清理取消退避并关闭在途 fd；已经交接的 fd 由回调接管。一条更晚的 `start()` 或 `restart()` 请求可以覆盖尚在排队的停机清理。
+- 临时 Channel 等待写就绪、错误或挂断。检查 `SO_ERROR` 及自连接后，成功 fd 在所属 loop 交给新连接回调，由回调负责接管及异常清理。若未配置回调或停机请求已生效，则关闭 fd。交接前移除临时 Channel，延迟到本批分发结束后销毁，回调可用同一个 fd 注册新的 Channel。
+- 拒绝连接等可重试错误、自连接、对端地址查询失败，以及创建 socket 时遇到 `EMFILE` 或 `ENFILE`，均在关闭当前 fd 后退避。首次延迟 500 ms，后续翻倍至 30 s。同步拨号遇到硬错误时记日志并关闭 fd。退避定时器弱引用 Connector，并用取消标记跳过已进入到期批次的旧回调。
+- `restart()` 在所属 loop 立即替换在途拨号、取消旧退避并将间隔恢复为 500 ms。一次成功拨号后如需重新拨号，使用 `restart()`。在其他 Channel 的事件回调中替换在途拨号时，通过 `queueInLoop()` 投递 `restart()`，留到本批事件分发后摘除临时 Channel。
+- 析构取消退避定时器。若仍有临时 Channel，须在所属 loop 线程安全摘除它，再关闭在途 fd。跨线程释放在途 Connector 时先调用 `stop()`，由排队任务持有实例至清理，销毁 loop 前须让它处理待办。退避中释放最后一个引用可立即析构。
 
 ## TcpConnection
 

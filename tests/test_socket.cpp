@@ -7,6 +7,7 @@
 #include <memory>
 #include <poll.h>
 #include <string>
+#include <system_error>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,8 @@ using namespace netlib;
 
 std::unique_ptr<Socket> makeSocketInOtherTranslationUnit(int fd);
 int acceptInOtherTranslationUnit(Socket& socket, InetAddress* peeraddr);
+sockaddr_in getPeerAddrInOtherTranslationUnit(int fd);
+bool isSelfConnectInOtherTranslationUnit(int fd);
 
 static void check(bool condition, const char* message) {
     if (!condition) {
@@ -207,6 +210,15 @@ static void test_accept_and_half_close() {
     check(peer.ip() == "127.0.0.1" && peer.port() == ::ntohs(clientAddress.sin_port)
           && peer.size() == sizeof(sockaddr_in), "accept returned an incorrect peer address");
 
+    const sockaddr_in clientPeer = getPeerAddrInOtherTranslationUnit(client.fd());
+    const sockaddr_in serverPeer = Socket::getPeerAddr(connection.fd());
+    check(clientPeer.sin_family == AF_INET && clientPeer.sin_port == address.sin_port
+          && clientPeer.sin_addr.s_addr == address.sin_addr.s_addr, "incorrect client peer");
+    check(serverPeer.sin_family == AF_INET && serverPeer.sin_port == clientAddress.sin_port
+          && serverPeer.sin_addr.s_addr == clientAddress.sin_addr.s_addr, "incorrect server peer");
+    check(!Socket::isSelfConnect(client.fd()) && !isSelfConnectInOtherTranslationUnit(connection.fd()),
+          "ordinary loopback connection reported as a self-connect");
+
     sendBytes(connection.fd(), "reply");
     connection.shutdownWrite();
     check(readBytes(client.fd(), 5) == "reply", "shutdownWrite discarded queued bytes");
@@ -215,6 +227,41 @@ static void test_accept_and_half_close() {
     check(::read(client.fd(), &byte, 1) == 0, "shutdownWrite did not produce peer EOF");
     sendBytes(client.fd(), "still-readable");
     check(readBytes(connection.fd(), 14) == "still-readable", "shutdownWrite closed read side");
+}
+
+static void test_self_connect() {
+    Socket socket(createTcpFd());
+    socket.bindAddress(InetAddress("127.0.0.1", 0));
+    const sockaddr_in address = localAddress(socket.fd());
+    const int result = ::connect(socket.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof address);
+    check(result == 0 || errno == EINPROGRESS, "connecting to own endpoint failed");
+    waitFor(socket.fd(), POLLOUT);
+    check(Socket::getSocketError(socket.fd()) == 0 && isSelfConnectInOtherTranslationUnit(socket.fd()),
+          "TCP socket connected to its own endpoint was not detected");
+
+    int fds[2];
+    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0, "socketpair failed");
+    Socket left(fds[0]);
+    Socket right(fds[1]);
+    check(!Socket::isSelfConnect(left.fd()), "non-IPv4 socket reported as a self-connect");
+}
+
+static void test_peer_address_errors() {
+    auto expectError = [](int fd, int expectedErrno) {
+        try {
+            getPeerAddrInOtherTranslationUnit(fd);
+            check(false, "getPeerAddr did not throw");
+        } catch (const std::system_error& error) {
+            const std::string context = "getpeername fd=" + std::to_string(fd);
+            check(error.code().value() == expectedErrno && error.code().category() == std::generic_category()
+                  && std::string(error.what()).find(context) != std::string::npos,
+                  "getPeerAddr lost the original error or fd context");
+        }
+    };
+
+    Socket unconnected(createTcpFd());
+    expectError(unconnected.fd(), ENOTCONN);
+    expectError(closedTcpFd(), EBADF);
 }
 
 static void test_error_reporting() {
@@ -272,6 +319,8 @@ int main() {
     test_fd_ownership();
     test_socket_options();
     test_accept_and_half_close();
+    test_self_connect();
+    test_peer_address_errors();
     test_error_reporting();
     test_fatal_errors_and_preconditions();
     std::cout << "test_socket: all passed\n";

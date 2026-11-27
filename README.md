@@ -10,6 +10,7 @@ netlib 是一个面向 Linux 的 C++17 header-only 网络库，通过对照 mudu
 - **定时任务**：EventLoop 通过 timerfd 调度单次和重复任务，支持绝对时间、延迟执行及通过 TimerId 取消。回调在所属 loop 线程执行。
 - **线程模型**：每个线程一个 EventLoop，主循环接收连接，工作循环按轮询分配连接；零工作线程时由主循环处理 I/O。
 - **TCP 与缓冲**：IPv4 非阻塞 socket、连接生命周期管理、Buffer 读写缓冲、跨线程发送、半关闭及对端 EOF 后排空已有输出。
+- **客户端拨号**：`Connector` 在指定 EventLoop 发起 IPv4 非阻塞连接，短暂故障时退避重拨，成功后将 fd 所有权交给回调。
 - **排空写停滞超时**：在首次 `start()` 尝试前调用 `TcpServer::setWriteDrainTimeout(seconds)` 为接入连接配置，默认 `0.0` 表示禁用。`TcpConnection` 同名接口可单独配置。关闭期间有积压且持续无写进展时，超时触发强制关闭。接口约定见 [设计文档](doc/design.md)。
 - **异步停机**：`TcpServer::stop(cb)` 停接后等待存量连接关闭，默认执行 `shutdown()` 排空输出，也可预先设置 `setConnectionStopCallback()` 由协议收尾。`stop(seconds, cb)` 支持设置总等待期限，`0.0` 直接强关。连接移表归零后在 baseLoop 执行 `cb`。
 - **基础设施**：同步流式日志、日志级别过滤、时间戳与项目断言；CMake target 传递 C++17 和线程依赖。
@@ -26,6 +27,7 @@ netlib/
 ├── include/netlib/                # header-only 公共头文件
 │   ├── tcpServer.h               # 服务端接入分发与连接管理
 │   ├── acceptor.h                # 监听 socket 与新连接接收
+│   ├── connector.h               # 客户端非阻塞拨号与退避重试
 │   ├── tcpConnection.h           # 连接状态、缓冲收发与关闭
 │   ├── Callbacks.h               # 连接与消息等回调类型别名
 │   ├── buffer.h                  # 输入/输出缓冲与 fd 读写
@@ -176,6 +178,7 @@ scripts/test_install.sh -j 2
 
 - 网络层目前支持 IPv4，默认事件后端为 epoll。连接空闲超时和协议心跳由上层协议或应用负责。
 - TcpServer 在主循环所属线程同步析构并回收工作线程。业务层可使用 `stop()` 及单连接停机回调组织优雅下线。线程与生命周期约定见 [设计文档](doc/design.md)。
+- 客户端当前提供 `Connector`。应用负责接管已建立的 fd 并管理连接生命周期，`TcpClient` 待实现。
 - 协程与调度相关代码保留为学习原型，工程化审查及与网络层的整合尚未完成。
 
 更多待办与暂缓事项见 [项目进度](doc/progress.md)。
