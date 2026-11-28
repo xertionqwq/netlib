@@ -45,6 +45,8 @@ public:
     void stop();
 
 private:
+    friend class TcpClient;
+
     enum class StateE {
         kDisconnected, // 未连接或正在等待退避闹钟（手里无 fd、无 Channel）
         kConnecting,   // SYN 已发出，正通过临时 Channel 等握手结果（独占在途 fd 与 Channel）
@@ -55,6 +57,7 @@ private:
 
     void startInLoop();            // 在所属 loop 线程检查状态并发起拨号
     void stopInLoop();             // 在所属 loop 线程取消退避并掐断在途握手
+    void stopSynchronously();      // TcpClient 在所属 loop 线程、事件分发之外析构时使用
     void connect();                // 创建新非阻塞 fd 并发起 ::connect，按错误码三路分流
     void connecting(int sockfd);   // 包装临时 Channel 注册到 Poller 等待握手结果
     int removeAndResetChannel();   // 从 Poller 摘除临时 Channel、安排延后析构并取出在途 fd
@@ -146,9 +149,19 @@ inline void Connector::stopInLoop() {
     cancelRetry();
     if (state_ == StateE::kConnecting) {
         // 掐断在途握手：摘除临时 Channel 并回收尚未交出的裸 fd
-        ::close(removeAndResetChannel());
+        channel_->disableAll();
+        channel_->remove();
+        ::close(channel_->fd());
+        channel_.reset();
         state_ = StateE::kDisconnected;
     }
+}
+
+inline void Connector::stopSynchronously() {
+    // 供 TcpClient 在事件分发之外析构时直接调 stopInLoop 当场回收定时器与在途 fd，不依赖下一轮待办队列
+    loop_->assertInLoopThread();
+    connect_ = false;
+    stopInLoop();
 }
 
 inline void Connector::connect() {

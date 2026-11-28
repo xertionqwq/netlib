@@ -84,6 +84,7 @@
 - 拒绝连接等可重试错误、自连接、对端地址查询失败，以及创建 socket 时遇到 `EMFILE` 或 `ENFILE`，均在关闭当前 fd 后退避。首次延迟 500 ms，后续翻倍至 30 s。同步拨号遇到硬错误时记日志并关闭 fd。退避定时器弱引用 Connector，并用取消标记跳过已进入到期批次的旧回调。
 - `restart()` 在所属 loop 立即替换在途拨号、取消旧退避并将间隔恢复为 500 ms。一次成功拨号后如需重新拨号，使用 `restart()`。在其他 Channel 的事件回调中替换在途拨号时，通过 `queueInLoop()` 投递 `restart()`，留到本批事件分发后摘除临时 Channel。
 - 析构取消退避定时器。若仍有临时 Channel，须在所属 loop 线程安全摘除它，再关闭在途 fd。跨线程释放在途 Connector 时先调用 `stop()`，由排队任务持有实例至清理，销毁 loop 前须让它处理待办。退避中释放最后一个引用可立即析构。
+- `TcpClient` 析构时在所属 loop 线程、事件分发之外同步停止内部 Connector。已进入待办队列的 Connector 任务仍可释放其引用，在途 fd 和退避定时器由同步停机当场清理。
 
 ## TcpConnection
 
@@ -146,3 +147,15 @@
 - 最后一条连接移表并排入 `connectDestroyed()` 后，取消总死线并将完成回调排队到 baseLoop。零工作线程时，完成回调排在这次连接清理之后。工作 loop 继续运行，线程池由 Server 析构回收。
 - 析构在 baseLoop 线程执行，通常安排在事件分发之外。停接后、没有归 baseLoop 的连接时，也可在 baseLoop 的定时回调中析构。析构使存活标志失效，取消总死线并阻止同批已取出的死线回调访问 Server，尚未执行的停机完成回调随之失效。
 - 析构按原有同步屏障强制清理。先停止接入并清理 baseLoop 连接，再等待各工作 loop 的清理及下一轮任务确认，最后回收线程池。工作 loop 不得自行退出。外部引用可能延后 fd 关闭，Server 销毁后不能继续使用其工作 loop 指针，或对保留连接调用需要该 loop 的方法。
+
+## TcpClient
+
+- 构造与析构均在所属 EventLoop 线程，析构安排在事件分发之外。EventLoop 必须比客户端存活更久。`connect()`、`disconnect()`、`stop()` 和 `connection()` 支持跨线程，调用期间须保证客户端与 EventLoop 存活。
+- `connect()` 在所属 loop 发起拨号。已有 Connected 连接时沿用该连接，旧连接正在关闭时等待它移除后重拨。每条新连接在上线回调执行前发布，因此回调内 `connection()` 可取得连接副本。连接名称包含客户端名、对端地址和递增序号。
+- `disconnect()` 取消拨号及重连，并对已建立的连接执行 `shutdown()`。此前进入输出缓冲的数据继续排空，客户端仍能读取对端回包直到对端 EOF。`stop()` 取消拨号及重连，保留已建立连接的数据收发。
+- 首次拨号中的可恢复错误由 Connector 按退避策略重试。`enableRetry()` 默认关闭，启用后，已交接连接意外断开且连接意愿仍有效时自动重拨。关闭期间显式调用 `connect()` 也可在旧连接移除后重拨。`retry()` 和 `enableRetry()` 支持跨线程。
+- 三类回调在首次请求 `connect()` 前串行配置，之后在所属 loop 线程配置，并应用于此后建立的连接。默认或空消息回调消费全部可读输入，连接与写完成回调可为空。`setWriteDrainTimeout(seconds)` 默认为 `0.0`，负数抛 `std::invalid_argument`。配置应用于新连接，在所属 loop 线程设置时也同步更新活动连接。
+- 客户端接管 fd 后查询两端地址并构造连接。建立失败时撤回发布的连接、移除 Channel 并记录错误，启用重连时检查连接意愿后重拨。正常关闭先完成下线回调，再从客户端移除并排队执行 `connectDestroyed()`。
+- 客户端析构使排队的拨号请求失效，同步取消退避、关闭在途 fd 并摘除活动连接的 Channel。保留的 `TcpConnectionPtr` 可延长已交接 fd 的寿命，最后一个引用释放时关闭 fd。EventLoop 销毁后，这些引用仅可用于查询无需访问 loop 的状态或释放。
+
+源码见 [tcpClient.h](../include/netlib/tcpClient.h)。

@@ -76,6 +76,16 @@ if(NETLIB_BUILD_TESTS)
     endforeach()
     target_compile_definitions(test_tcpserver_ndebug PRIVATE NDEBUG)
 
+    foreach(client_target IN ITEMS test_tcpclient test_tcpclient_ndebug)
+        add_executable(${client_target} tests/test_tcpclient.cpp tests/test_tcpclient_peer.cpp)
+        target_link_libraries(${client_target} PRIVATE netlib)
+        target_link_options(${client_target} PRIVATE "-Wl,--wrap=connect" "-Wl,--wrap=send"
+            "-Wl,--wrap=readv" "-Wl,--wrap=epoll_ctl")
+        add_test(NAME ${client_target} COMMAND ${client_target})
+        set_tests_properties(${client_target} PROPERTIES TIMEOUT 20)
+    endforeach()
+    target_compile_definitions(test_tcpclient_ndebug PRIVATE NDEBUG)
+
     # 示例配置、真实 TCP 回声及正常停止的进程内验证。
     foreach(echo_target IN ITEMS test_echo_support test_echo_support_ndebug)
         add_executable(${echo_target} tests/test_echo_support.cpp)

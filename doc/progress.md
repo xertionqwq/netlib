@@ -1,10 +1,10 @@
 # 项目进度
 
-更新日期：2026-11-27。
+更新日期：2026-11-28。
 
 ## 当前状态
 
-项目为 C++17、Linux、header-only 网络库，无第三方库依赖。当前沿 muduo 路线完善 Reactor；线程、连接与服务端已形成最小实现，回声示例、CMake 安装和自动回归入口已接通。
+项目为 C++17、Linux、header-only 网络库，无第三方库依赖。当前沿 muduo 路线完善 Reactor；客户端和服务端已形成最小的双端收发闭环，回声示例、CMake 安装和自动回归入口已接通。
 
 muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文档已按职责整理；跨端与回环压测阶段已完成：3 Mbps 时公网 5 B ping-pong 平台约 6.2k QPS，50 Mbps 时约 29k；本机回环约 70k–105k QPS，客户端与服务端共享 2 vCPU。已记录当前环境下的吞吐，尚未测得独立服务端极限，公网小包平台的具体限制位置仍待验证。[README](../README.md) 已补齐项目介绍、快速运行、文档导航与定时任务示例。协程仍为学习原型，后续单独讨论工程化与整合。
 
@@ -28,6 +28,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | Acceptor | 最小实现 | 监听与接入、fd 交接、EMFILE 预留 fd 快速恢复及 EMFILE/ENFILE 冷却恢复 |
 | Connector | 最小实现 | IPv4 非阻塞拨号、fd 交接、退避重试、跨线程启停及所属 loop 重拨 |
 | TcpConnection | 最小实现 | 缓冲读写、跨线程发送、EOF 后输出排空、可选排空写停滞超时、半关闭、强制关闭与延迟强制关闭 |
+| TcpClient | 最小实现 | 管理单条客户端连接、跨线程控制、半关闭、可选断线重连及同步析构清理 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
 | 构建与验证 | 已接通 | CMake 安装导出、日常回归和独立使用方安装验证 |
@@ -50,7 +51,6 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 - TcpServer 支持异步 `stop()`。应用通过单连接停机回调安排协议收尾，并选择是否设置总死线。析构仍按强制清理处理。
 - 回声示例首次收到停止信号后关闭监听，并在 `--stop-timeout` 期限内排空已有回声，默认 `0.5` 秒。再次收到停止信号时立即进入强制清理。
 - 连接空闲超时和协议心跳由上层协议或应用负责。应用可通过 `forceCloseWithDelay()` 为连接设置兜底关闭期限。
-- 客户端已完成 `Connector` 阶段。`TcpClient` 待实现，现阶段由应用接管拨号成功的 fd。
 - 当前仅支持 IPv4，默认 Poller 工厂仅提供 epoll 后端。
 - 公网小包吞吐平台的具体限制位置尚未定位；原始压测产物与临时客户端位于仓库外，独立服务端极限及同地域客户端对照尚未验证。
 
@@ -63,6 +63,11 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-28 TcpClient 与 TcpServer 双端回归
+
+- `./scripts/test.sh -j 4` 全量回归 39/39 通过。新增 TcpClient 常规和 NDEBUG 多翻译单元专项，验证双端收发、半关闭、重连、真实 TCP 写停滞超时、建立失败回滚及同步析构。两个专项目标各连续通过 5 次，NDEBUG 专项也通过 Clang ASan/UBSan。
+- `./scripts/test_install.sh -j 4` 确认 `tcpClient.h` 安装到两种布局，迁移后的四组 Debug/Release 独立使用方均通过。
 
 2026-11-27 Connector 与 Socket 客户端第一阶段验证
 

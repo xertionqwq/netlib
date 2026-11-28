@@ -37,6 +37,7 @@ ctest -R '^test_timer(queue)?(_ndebug)?$' --output-on-failure
 ctest -R '^test_net$' --output-on-failure
 ctest -R '^test_buffer(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpconnection(_ndebug)?$' --output-on-failure
+ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_support(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_process$' --output-on-failure
@@ -50,6 +51,8 @@ ctest -R '^test_acceptor(_ndebug)?$' --output-on-failure
 Timer 专项覆盖 Timestamp 的微秒存储、亚秒差值与加减、64 位格式化、当前时间，以及 Timer 的亚秒重启、单次失效和跨翻译单元序列号共享。[TimerQueue 专项](../tests/test_timerqueue.cpp) 使用真实 EventLoop 和 timerfd，验证单位换算、待入队取消、析构后处理待办、注册与读取失败，以及回调异常的传播、到期批次恢复和剩余任务唤醒。专项也覆盖 EventLoop 四个定时接口，以及 timerfd 和 eventfd 的 Channel 注册失败后清理。两组专项均包含 NDEBUG 版本。
 
 Socket 专项使用真实回环 TCP 连接验证两端地址、自连接检测和 `getpeername` 错误上下文。Connector 专项验证真实回环拨号、fd 交接后立即注册新 Channel 收发、无回调时关闭，以及拒连后启动监听并重拨。故障注入补充同步拒连、独立 HUP、ERR 与写就绪同批、fd 耗尽、自连接、地址查询失败和硬错误。生命周期用例覆盖跨线程与同批事件内停止、重启、退避复位及到期批次内安全析构。两组均包含常规和 NDEBUG 多翻译单元测试。参见 [Socket 专项](../tests/test_socket.cpp) 和 [Connector 专项](../tests/test_connector.cpp)。
+
+TcpClient 专项通过真实回环验证与 TcpServer 的二进制收发、跨线程发送、半关闭后读取回包及默认输入消费。重连用例覆盖晚启动服务端、被动断线、手动重拨、旧连接尚在半关闭时重拨及停止重连。其余用例以停止读取的 TCP 对端验证排空超时，用注册故障验证建立回滚，并覆盖在途拨号、退避和已连接时同步析构以及错误线程断言。专项包含常规和 NDEBUG 多翻译单元测试。见 [TcpClient 专项](../tests/test_tcpclient.cpp)。
 
 ## 回声示例与验证范围
 
