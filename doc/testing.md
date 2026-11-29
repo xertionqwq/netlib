@@ -41,6 +41,7 @@ ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_support(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_process$' --output-on-failure
+ctest -R '^test_echo_client_(support(_ndebug)?|process)$' --output-on-failure
 ctest -R '^test_pingpong_support(_ndebug)?$' --output-on-failure
 ctest -R '^test_pingpong_process$' --output-on-failure
 ctest -R '^test_socket(_ndebug)?$' --output-on-failure
@@ -76,14 +77,18 @@ scripts/test.sh -R '^test_echo_process$'
 | [TcpConnection](../tests/test_tcpconnection.cpp)，含 NDEBUG 与 peer 翻译单元 | 缓冲收发、错误与关闭；EOF 排空、本端先 shutdown、FIN 去重、拒绝新发送及 forceClose/EPIPE 中止 |
 | [echo 支持测试](../tests/test_echo_support.cpp)，含 NDEBUG | 复用示例类，覆盖 0/1/3 工作线程、中文持续回声、4 MiB 慢读半关闭和首次信号排空、信号逐条回调、READY 刷新、资源与信号屏蔽字恢复、初始化失败清理 |
 | [正式程序子进程测试](../tests/test_echo_process.cpp) | 实际 main、帮助与非法参数、实际线程数、连续中文和二进制分批回声、2 MiB 双向收发、8 客户端并发、8 MiB 慢读半关闭、首个信号排空和第二个信号强退、STOPPED 与 waitpid 回收 |
+| [echo_client 支持测试](../tests/test_echo_client_support.cpp)，含 NDEBUG | 参数、空管道 HUP、分片 UTF-8 和二进制、2 MiB 真实发送背压、普通文件 EPERM 回退、输出短写及 EINTR、断线重连、信号停机及资源恢复 |
+| [echo_client 双进程联调测试](../tests/test_echo_client_process.cpp) | 启动真实客户端和服务端，验证帮助和错误退出码、管道与两类重定向的 stdout 字节一致性、破损输出管道报错及服务端 STOPPED |
 | [pingpong 支持测试](../tests/test_pingpong_support.cpp)，含 NDEBUG | 乒乓参数校验、0/2 客户端工作线程多连接往返与半关闭整块排空、对端提前停机退出、`--retry` 断线自动重连、停滞对端 `stop-timeout` 强关及 fd/线程零泄漏 |
 | [pingpong 双进程联调测试](../tests/test_pingpong_process.cpp) | 启动真实 `echo_server` 与 `pingpong_client` 子进程，验证 `--help` 与非法参数退出码、真实多连接乒乓往返及 `SUMMARY` 字节对齐 |
 
 支持测试限制真实内核发送缓冲，用短写或 EAGAIN 和收发计数确认待发输出。子进程驱动通过 posix_spawn 启动正式 echo_server，使用实际 TCP 队列确认请求已读入且回声仍有积压，再发首个信号，探测监听端口拒接后读取完整回声及 EOF。二次信号专项持有活动连接，等监听端口拒接后再次发送同种信号，并验证进程提前退出。
 
-子进程测试只在测试与示例同时启用时登记，构建依赖及可执行路径由 CMake 传递。启动与退出各限 3 秒，每组收发限 6 秒，共享 20 秒总期限，CTest 外层限 30 秒。等待期间同步消费输出，stdout 限 8 KiB，stderr 仅保留末尾 64 KiB；失败报告场景和输出尾部，先 SIGTERM 等待最多 500 毫秒，再按需 SIGKILL 并 waitpid。驱动仅操作自己持有的子进程。
+子进程测试只在测试与示例同时启用时登记，构建依赖及可执行路径由 CMake 传递。`test_echo_process` 的启动与退出各限 3 秒，每组收发限 6 秒，共享 20 秒总期限，CTest 外层限 30 秒。等待期间同步消费输出，stdout 限 8 KiB，stderr 仅保留末尾 64 KiB；失败报告场景和输出尾部，先 SIGTERM 等待最多 500 毫秒，再按需 SIGKILL 并 waitpid。驱动仅操作自己持有的子进程。
 
 可单独以 Release 构建 `echo_server` 与 `test_echo_process` 验证；这不构成其他学习原型的 Release 回归。
+
+`echo_client` 支持测试让回声服务端暂缓读取，并限制真实 TCP 发送缓冲。测试检查发送实际发生短写或 EAGAIN，以及写完当前块前未发起下一次输入读取。普通文件回退会经现有 Poller 在 stderr 记录一次 EPERM，客户端仍继续分块转发。双进程测试使用临时文件捕获二进制输出，以完整比对 `stdout`。
 
 ## 安装与独立使用方验证
 

@@ -54,6 +54,8 @@ netlib/
 ├── examples/
 │   ├── echo_server.cpp           # 回声服务器入口
 │   ├── echo_server.h             # 回声服务器配置与回显回调
+│   ├── echo_client.cpp           # 单连接终端与流式回声客户端入口
+│   ├── echo_client.h             # 输入背压、原样回显与信号退出
 │   ├── pingpong_client.cpp       # 多连接字节流乒乓客户端入口
 │   ├── pingpong_client.h         # 乒乓会话、线程池调度与吞吐统计
 │   └── signal_stop.h             # 示例共用的 signalfd 信号退出与参数解析
@@ -87,7 +89,7 @@ cmake -S . -B build/quickstart \
     -DCMAKE_BUILD_TYPE=Debug \
     -DNETLIB_BUILD_EXAMPLES=ON \
     -DNETLIB_BUILD_TESTS=OFF
-cmake --build build/quickstart --target echo_server pingpong_client -j 2
+cmake --build build/quickstart --target echo_server echo_client pingpong_client -j 2
 ./build/quickstart/echo_server --port 12300 --threads 1
 ```
 
@@ -110,6 +112,20 @@ nc 127.0.0.1 12300
 - `--help`：查看帮助。
 
 示例入口见 [echo_server.cpp](examples/echo_server.cpp)，回声回调见 [echo_server.h](examples/echo_server.h)，共用信号处理见 [signal_stop.h](examples/signal_stop.h)。示例在入口设置 WARN 日志级别，日志写入 stderr，READY/STOPPED 写入 stdout。
+
+## 交互与流式回声客户端
+
+回声服务器就绪后，用配套的 `echo_client` 交互输入，或将管道和文件的字节原样发送并接收。
+
+```sh
+./build/quickstart/echo_client --host 127.0.0.1 --port 12300
+printf '中文回声\n' | ./build/quickstart/echo_client
+./build/quickstart/echo_client < input.bin > echo.bin
+```
+
+客户端默认连接 `127.0.0.1:12300`。标准输出只写回显数据，日志和错误输出到 stderr。终端按 Ctrl+D 或管道和文件读到 EOF 时，客户端关闭 TCP 写端，继续接收回显直到对端关闭。输入按块读取，待上一块写完才继续。普通文件与 `/dev/null` 走分块读取回退。
+
+`--retry` 在连接断开后继续转发尚未读取的输入，默认关闭。首次 `SIGINT` 或 `SIGTERM` 停止读取输入，并在 `--stop-timeout` 期限内等待回显收尾，默认 `0.5` 秒。到期、再次收到信号或超时设为 `0` 时强制关闭。标准输出使用同步写入，目的端阻塞时事件循环也会等待。
 
 ## 调度定时任务
 

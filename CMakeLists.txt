@@ -97,6 +97,17 @@ if(NETLIB_BUILD_TESTS)
     endforeach()
     target_compile_definitions(test_echo_support_ndebug PRIVATE NDEBUG)
 
+    foreach(echo_client_target IN ITEMS test_echo_client_support test_echo_client_support_ndebug)
+        add_executable(${echo_client_target} tests/test_echo_client_support.cpp)
+        target_link_libraries(${echo_client_target} PRIVATE netlib)
+        target_compile_options(${echo_client_target} PRIVATE -U_FORTIFY_SOURCE)
+        target_link_options(${echo_client_target} PRIVATE "-Wl,--wrap=connect" "-Wl,--wrap=accept4"
+            "-Wl,--wrap=read" "-Wl,--wrap=readv" "-Wl,--wrap=send" "-Wl,--wrap=write" "-Wl,--wrap=epoll_ctl")
+        add_test(NAME ${echo_client_target} COMMAND ${echo_client_target})
+        set_tests_properties(${echo_client_target} PROPERTIES TIMEOUT 20)
+    endforeach()
+    target_compile_definitions(test_echo_client_support_ndebug PRIVATE NDEBUG)
+
     foreach(pingpong_target IN ITEMS test_pingpong_support test_pingpong_support_ndebug)
         add_executable(${pingpong_target} tests/test_pingpong_support.cpp)
         target_link_libraries(${pingpong_target} PRIVATE netlib)
@@ -237,6 +248,9 @@ if(NETLIB_BUILD_EXAMPLES)
     add_executable(echo_server examples/echo_server.cpp)
     target_link_libraries(echo_server PRIVATE netlib)
 
+    add_executable(echo_client examples/echo_client.cpp)
+    target_link_libraries(echo_client PRIVATE netlib)
+
     add_executable(pingpong_client examples/pingpong_client.cpp)
     target_link_libraries(pingpong_client PRIVATE netlib)
 
@@ -246,6 +260,13 @@ if(NETLIB_BUILD_EXAMPLES)
         add_dependencies(test_echo_process echo_server)
         add_test(NAME test_echo_process COMMAND test_echo_process $<TARGET_FILE:echo_server>)
         set_tests_properties(test_echo_process PROPERTIES TIMEOUT 30)
+
+        add_executable(test_echo_client_process tests/test_echo_client_process.cpp)
+        target_link_libraries(test_echo_client_process PRIVATE netlib)
+        add_dependencies(test_echo_client_process echo_server echo_client)
+        add_test(NAME test_echo_client_process
+            COMMAND test_echo_client_process $<TARGET_FILE:echo_server> $<TARGET_FILE:echo_client>)
+        set_tests_properties(test_echo_client_process PROPERTIES TIMEOUT 20)
 
         add_executable(test_pingpong_process tests/test_pingpong_process.cpp)
         target_link_libraries(test_pingpong_process PRIVATE netlib)

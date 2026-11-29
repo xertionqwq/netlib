@@ -1,6 +1,6 @@
 # 项目进度
 
-更新日期：2026-11-28。
+更新日期：2026-11-29。
 
 ## 当前状态
 
@@ -31,6 +31,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | TcpClient | 最小实现 | 管理单条客户端连接、跨线程控制、半关闭、可选断线重连及同步析构清理 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
+| EchoClient 示例 | 最小示例 | 单连接终端和流式回声、单块发送背压、普通文件输入、EOF 半关闭、可选重连和两段式信号停机 |
 | PingPongClient 示例 | 最小示例 | 配套回声服务器的多线程多连接字节流乒乓客户端、半关闭整块排空、可选断线重连与吞吐汇总 |
 | 构建与验证 | 已接通 | CMake 安装导出、日常回归和独立使用方安装验证 |
 | Timer / TimerQueue | 最小实现 | 支持单次和重复任务、基于 timerfd 的事件分发及通过 TimerId 取消，已接入 EventLoop |
@@ -64,6 +65,12 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-29 EchoClient 终端与流式回声验证
+
+- `./scripts/test.sh -j 4` 全量回归 45/45 通过。新增 EchoClient 常规与 NDEBUG 支持测试及真实双进程测试，覆盖空管道、分片 UTF-8 和二进制、2 MiB 真实发送背压、文件回退、EOF 半关闭、重连和信号停机。三个新目标各连续通过 5 次，NDEBUG 支持测试通过 ASan/UBSan。
+- 伪终端验证同一 fd 用于 stdin 和 stdout 时的交互回显、Ctrl+D 退出及文件状态标志保留。
+- `./scripts/test_install.sh -j 4` 两种布局迁移后的四组 Debug/Release 独立使用方验证通过。
 
 2026-11-28 PingPongClient 双端回归
 
