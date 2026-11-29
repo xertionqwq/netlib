@@ -53,7 +53,8 @@ netlib/
 │   └── scheduler.h               # 协程调度学习原型
 ├── examples/
 │   ├── echo_server.cpp           # 回声服务器入口
-│   └── echo_server.h             # 示例配置、回声回调与信号停止
+│   ├── echo_server.h             # 回声服务器配置与回显回调
+│   └── signal_stop.h             # 示例共用的 signalfd 信号退出与参数解析
 ├── tests/
 │   ├── test_*.cpp                # 模块专项、辅助翻译单元与进程回归
 │   ├── support/netlib/defaultPoller.h  # EventLoop 测试的故障注入后端
@@ -105,7 +106,7 @@ nc 127.0.0.1 12300
 - `--stop-timeout seconds`：首次信号后的停机等待上限，默认 `0.5` 秒。接受定时器可表示的非负有限秒数，`0` 直接强关。
 - `--help`：查看帮助。
 
-示例入口见 [echo_server.cpp](examples/echo_server.cpp)，回声回调与信号停止支持见 [echo_server.h](examples/echo_server.h)。示例在入口设置 WARN 日志级别，日志写入 stderr，READY/STOPPED 写入 stdout。
+示例入口见 [echo_server.cpp](examples/echo_server.cpp)，回声回调见 [echo_server.h](examples/echo_server.h)，共用信号处理见 [signal_stop.h](examples/signal_stop.h)。示例在入口设置 WARN 日志级别，日志写入 stderr，READY/STOPPED 写入 stdout。
 
 ## 调度定时任务
 
