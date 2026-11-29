@@ -31,6 +31,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | TcpClient | 最小实现 | 管理单条客户端连接、跨线程控制、半关闭、可选断线重连及同步析构清理 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
+| PingPongClient 示例 | 最小示例 | 配套回声服务器的多线程多连接字节流乒乓客户端、半关闭整块排空、可选断线重连与吞吐汇总 |
 | 构建与验证 | 已接通 | CMake 安装导出、日常回归和独立使用方安装验证 |
 | Timer / TimerQueue | 最小实现 | 支持单次和重复任务、基于 timerfd 的事件分发及通过 TimerId 取消，已接入 EventLoop |
 | Fiber / Scheduler | 已有学习原型 | 尚未与 Reactor 整合，跨翻译单元和 NDEBUG 适配待审查 |
@@ -63,6 +64,11 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-28 PingPongClient 双端回归
+
+- `./scripts/test.sh -j 4` 全量回归 42/42 通过。新增 `pingpong_client` 示例及进程内支持测试（含 NDEBUG）与 `echo_server` 双进程联调黑盒测试。
+- `./scripts/test_install.sh -j 4` 确认 `tcpClient.h` 安装到两种布局，迁移后的四组 Debug/Release 独立使用方均通过。
 
 2026-11-28 TcpClient 与 TcpServer 双端回归
 

@@ -41,6 +41,8 @@ ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_support(_ndebug)?$' --output-on-failure
 ctest -R '^test_echo_process$' --output-on-failure
+ctest -R '^test_pingpong_support(_ndebug)?$' --output-on-failure
+ctest -R '^test_pingpong_process$' --output-on-failure
 ctest -R '^test_socket(_ndebug)?$' --output-on-failure
 ctest -R '^test_connector(_ndebug)?$' --output-on-failure
 ctest -R '^test_acceptor(_ndebug)?$' --output-on-failure
@@ -74,6 +76,8 @@ scripts/test.sh -R '^test_echo_process$'
 | [TcpConnection](../tests/test_tcpconnection.cpp)，含 NDEBUG 与 peer 翻译单元 | 缓冲收发、错误与关闭；EOF 排空、本端先 shutdown、FIN 去重、拒绝新发送及 forceClose/EPIPE 中止 |
 | [echo 支持测试](../tests/test_echo_support.cpp)，含 NDEBUG | 复用示例类，覆盖 0/1/3 工作线程、中文持续回声、4 MiB 慢读半关闭和首次信号排空、信号逐条回调、READY 刷新、资源与信号屏蔽字恢复、初始化失败清理 |
 | [正式程序子进程测试](../tests/test_echo_process.cpp) | 实际 main、帮助与非法参数、实际线程数、连续中文和二进制分批回声、2 MiB 双向收发、8 客户端并发、8 MiB 慢读半关闭、首个信号排空和第二个信号强退、STOPPED 与 waitpid 回收 |
+| [pingpong 支持测试](../tests/test_pingpong_support.cpp)，含 NDEBUG | 乒乓参数校验、0/2 客户端工作线程多连接往返与半关闭整块排空、对端提前停机退出、`--retry` 断线自动重连、停滞对端 `stop-timeout` 强关及 fd/线程零泄漏 |
+| [pingpong 双进程联调测试](../tests/test_pingpong_process.cpp) | 启动真实 `echo_server` 与 `pingpong_client` 子进程，验证 `--help` 与非法参数退出码、真实多连接乒乓往返及 `SUMMARY` 字节对齐 |
 
 支持测试限制真实内核发送缓冲，用短写或 EAGAIN 和收发计数确认待发输出。子进程驱动通过 posix_spawn 启动正式 echo_server，使用实际 TCP 队列确认请求已读入且回声仍有积压，再发首个信号，探测监听端口拒接后读取完整回声及 EOF。二次信号专项持有活动连接，等监听端口拒接后再次发送同种信号，并验证进程提前退出。
 

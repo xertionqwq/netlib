@@ -54,6 +54,8 @@ netlib/
 ├── examples/
 │   ├── echo_server.cpp           # 回声服务器入口
 │   ├── echo_server.h             # 回声服务器配置与回显回调
+│   ├── pingpong_client.cpp       # 多连接字节流乒乓客户端入口
+│   ├── pingpong_client.h         # 乒乓会话、线程池调度与吞吐统计
 │   └── signal_stop.h             # 示例共用的 signalfd 信号退出与参数解析
 ├── tests/
 │   ├── test_*.cpp                # 模块专项、辅助翻译单元与进程回归
@@ -85,13 +87,14 @@ cmake -S . -B build/quickstart \
     -DCMAKE_BUILD_TYPE=Debug \
     -DNETLIB_BUILD_EXAMPLES=ON \
     -DNETLIB_BUILD_TESTS=OFF
-cmake --build build/quickstart --target echo_server -j 2
+cmake --build build/quickstart --target echo_server pingpong_client -j 2
 ./build/quickstart/echo_server --port 12300 --threads 1
 ```
 
-看到 `READY 0.0.0.0:12300` 后，在另一个终端用 nc 连接：
+看到 `READY 0.0.0.0:12300` 后，可在另一个终端用配套的 `pingpong_client` 发起多连接字节流乒乓测试，或用 `nc` 交互连接：
 
 ```sh
+./build/quickstart/pingpong_client --host 127.0.0.1 --port 12300 --threads 1 --connections 4 --block-size 1024 --duration 2
 nc 127.0.0.1 12300
 ```
 
