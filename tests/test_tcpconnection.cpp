@@ -3,7 +3,9 @@
 #include "netlib/timer.h"
 
 #include <algorithm>
+#include <any>
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -11,7 +13,9 @@
 #include <iostream>
 #include <poll.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <thread>
 #include <vector>
 
@@ -22,6 +26,9 @@ void shutdownTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
 void forceCloseTcpConnectionInOtherTranslationUnit(const TcpConnectionPtr& conn);
 void forceCloseWithDelayInOtherTranslationUnit(const TcpConnectionPtr& conn, double seconds);
 void setWriteDrainTimeoutInOtherTranslationUnit(const TcpConnectionPtr& conn, double seconds);
+void setContextInOtherTranslationUnit(TcpConnection& conn, std::any context);
+const std::any& getContextInOtherTranslationUnit(const TcpConnection& conn);
+std::any* getMutableContextInOtherTranslationUnit(TcpConnection& conn);
 
 namespace {
 const char* currentTest = "setup";
@@ -32,6 +39,27 @@ void check(bool condition, const char* message) {
         std::cout << "[FAIL] " << currentTest << ": " << message << std::endl;
         std::exit(EXIT_FAILURE);
     }
+}
+
+template <typename Callback>
+void expectAbort(Callback callback) {
+    const pid_t child = ::fork();
+    check(child >= 0, "fork failed");
+    if (child == 0) {
+        const rlimit limit{0, 0};
+        if (::setrlimit(RLIMIT_CORE, &limit) != 0 ||
+            std::freopen("/dev/null", "w", stderr) == nullptr)
+            ::_exit(2);
+        callback();
+        ::_exit(0);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = ::waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check(waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+          "wrong-thread context access did not abort");
 }
 
 struct IoProbe {
@@ -281,6 +309,111 @@ void test_creation_and_optional_callbacks() {
               "cleanup state, rejected Buffer, or Socket ownership changed");
         f.conn.reset();
         check(fdClosed(f.fd), "last connection reference did not release fd");
+    }
+}
+
+void test_context_in_callbacks() {
+    struct ParsedInput {
+        std::string bytes;
+        size_t fragments = 0;
+    };
+    Fixture f;
+    check(!getContextInOtherTranslationUnit(*f.conn).has_value() &&
+          std::any_cast<ParsedInput>(f.conn->getMutableContext()) == nullptr,
+          "connection context was not initially empty");
+    std::thread configure([&] {
+        setContextInOtherTranslationUnit(*f.conn, ParsedInput{});
+        check(std::any_cast<ParsedInput>(&f.conn->getContext()) != nullptr &&
+              std::any_cast<int>(f.conn->getMutableContext()) == nullptr,
+              "pre-establishment context had the wrong type");
+    });
+    configure.join();
+
+    const std::vector<std::string> fragments{"first\r", "\n", std::string("body\0", 5)};
+    const std::string expected = fragments[0] + fragments[1] + fragments[2];
+    int down = 0;
+    f.conn->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+        const auto* input = std::any_cast<ParsedInput>(&getContextInOtherTranslationUnit(*conn));
+        check(input != nullptr, "connection callback lost its context");
+        if (conn->connected()) {
+            check(input->fragments == 0 && input->bytes.empty(), "up callback lost the initial state");
+        } else if (conn->disconnected()) {
+            check(input->fragments == fragments.size() && input->bytes == expected,
+                  "down callback did not see the final context");
+            ++down;
+        }
+    });
+    f.conn->setMessageCallback([&](const TcpConnectionPtr& conn, Buffer* buffer, Timestamp) {
+        auto* input = std::any_cast<ParsedInput>(getMutableContextInOtherTranslationUnit(*conn));
+        check(input && input->fragments < fragments.size(), "message callback lost its context");
+        const std::string data = buffer->retrieveAllAsString();
+        check(data == fragments[input->fragments], "unexpected message fragment");
+        input->bytes += data;
+        ++input->fragments;
+        if (input->fragments < fragments.size())
+            sendPeer(f.pair.peer(), fragments[input->fragments]);
+        else
+            check(::shutdown(f.pair.peer(), SHUT_WR) == 0, "peer half-close failed");
+    });
+    f.conn->setCloseCallback([&](const TcpConnectionPtr&) { f.loop.quit(); });
+    f.conn->connectEstablished();
+    sendPeer(f.pair.peer(), fragments.front());
+    f.loop.runAfter(2.0, [] { check(false, "context callback test timed out"); });
+    f.loop.loop();
+    check(down == 1, "context test missed the down callback");
+    f.conn->connectDestroyed();
+    const auto* input = std::any_cast<ParsedInput>(&f.conn->getContext());
+    check(input && input->bytes == expected, "connection cleanup erased the context");
+
+    f.conn->setContext(42);
+    const auto* replacement = std::any_cast<int>(&f.conn->getContext());
+    check(replacement && *replacement == 42 && std::any_cast<ParsedInput>(f.conn->getMutableContext()) == nullptr,
+          "assigning a new context type did not replace the old one");
+    f.conn->setContext(std::any{});
+    check(!f.conn->getContext().has_value(), "assigning an empty any did not clear the context");
+}
+
+void test_context_lifetime() {
+    struct TrackedContext {
+        explicit TrackedContext(int& destructions) : destructions(destructions) {}
+        ~TrackedContext() { ++destructions; }
+        int& destructions;
+    };
+    int destructions = 0;
+    Fixture f;
+    f.conn->getMutableContext()->emplace<TrackedContext>(destructions);
+    auto retained = f.conn;
+    int down = 0;
+    f.conn->setConnectionCallback([&](const TcpConnectionPtr& conn) {
+        if (conn->disconnected()) {
+            check(std::any_cast<TrackedContext>(&conn->getContext()) != nullptr,
+                  "connectDestroyed cleared the context before notifying down");
+            ++down;
+        }
+    });
+    f.conn->connectEstablished();
+    f.conn->connectDestroyed();
+    f.conn.reset();
+    check(down == 1 && destructions == 0 && !fdClosed(f.fd),
+          "connection cleanup released the context while a reference remained");
+    retained.reset();
+    check(destructions == 1 && fdClosed(f.fd), "last connection reference did not release the context");
+}
+
+void test_context_thread_affinity() {
+    using AccessContext = void (*)(TcpConnection&);
+    const AccessContext accessors[] = {
+        [](TcpConnection& conn) { conn.setContext(1); },
+        [](TcpConnection& conn) { (void)conn.getContext(); },
+        [](TcpConnection& conn) { (void)conn.getMutableContext(); },
+    };
+    for (const auto access : accessors) {
+        expectAbort([access] {
+            Fixture f;
+            f.conn->connectEstablished();
+            std::thread worker([&] { access(*f.conn); });
+            worker.join();
+        });
     }
 }
 
@@ -1024,6 +1157,9 @@ int main() {
         void (*run)();
     } tests[] = {
         {"creation_and_optional_callbacks", test_creation_and_optional_callbacks},
+        {"context_in_callbacks", test_context_in_callbacks},
+        {"context_lifetime", test_context_lifetime},
+        {"context_thread_affinity", test_context_thread_affinity},
         {"read_binary_timestamp_and_eof", test_read_binary_timestamp_and_eof},
         {"read_error_classification", test_read_error_classification},
         {"send_overloads_and_callback_snapshot", test_send_overloads_and_callback_snapshot},

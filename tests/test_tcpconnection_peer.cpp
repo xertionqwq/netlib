@@ -22,3 +22,15 @@ void forceCloseWithDelayInOtherTranslationUnit(const netlib::TcpConnectionPtr& c
 void setWriteDrainTimeoutInOtherTranslationUnit(const netlib::TcpConnectionPtr& conn, double seconds) {
     conn->setWriteDrainTimeout(seconds);
 }
+
+void setContextInOtherTranslationUnit(netlib::TcpConnection& conn, std::any context) {
+    conn.setContext(std::move(context));
+}
+
+const std::any& getContextInOtherTranslationUnit(const netlib::TcpConnection& conn) {
+    return conn.getContext();
+}
+
+std::any* getMutableContextInOtherTranslationUnit(netlib::TcpConnection& conn) {
+    return conn.getMutableContext();
+}

@@ -20,6 +20,10 @@ Buffer makeBufferInOtherTranslationUnit(size_t initialSize);
 void appendInOtherTranslationUnit(Buffer& buffer, const std::string& data);
 const size_t* bufferConstantInOtherTranslationUnit();
 ssize_t writeInOtherTranslationUnit(Buffer& buffer, int fd, int* savedErrno);
+const char* crlfConstantInOtherTranslationUnit();
+const char* findCRLFInOtherTranslationUnit(const Buffer& buffer);
+const char* findCRLFInOtherTranslationUnit(const Buffer& buffer, const char* start);
+void retrieveUntilInOtherTranslationUnit(Buffer& buffer, const char* end);
 
 namespace {
 int watchedWriteFd = -1;
@@ -187,6 +191,58 @@ static void test_self_append() {
     grow.append("abcdefgh", 8);
     grow.append(grow.peek() + 1, 6);
     checkContent(grow, "abcdefghbcdefg");
+}
+
+static void test_find_crlf() {
+    Buffer buffer(0);
+    check(buffer.findCRLF() == nullptr && buffer.findCRLF(buffer.peek()) == nullptr,
+          "empty buffer reported a CRLF");
+    buffer.retrieveUntil(buffer.peek());
+    for (const char* incomplete : {"\r", "\n", "\n\r"}) {
+        buffer.append(incomplete);
+        check(buffer.findCRLF() == nullptr, "isolated newline bytes matched a CRLF");
+        checkContent(buffer, incomplete);
+        buffer.retrieveAll();
+    }
+
+    buffer.append("split\r", 6);
+    check(buffer.findCRLF() == nullptr, "trailing CR matched before LF was appended");
+    buffer.append("\n", 1);
+    check(findCRLFInOtherTranslationUnit(buffer) == buffer.peek() + 5,
+          "CRLF split across append calls was missed");
+    checkContent(buffer, "split\r\n");
+}
+
+static void test_retrieve_crlf_lines() {
+    Buffer buffer;
+    const std::string binaryLine("a\rb\0c", 5);
+    const std::string body("bo\0dy", 5);
+    const std::string data = "\r\n" + binaryLine + "\r\nlast\r\n" + body;
+    buffer.append(data);
+    const char* first = buffer.peek();
+    const char* end = first + buffer.readableBytes();
+
+    check(buffer.findCRLF() == first, "leading empty line was missed");
+    check(findCRLFInOtherTranslationUnit(buffer, first + 1) == first + 2 + binaryLine.size(),
+          "search from the middle matched an earlier CRLF or missed the next line");
+    check(buffer.findCRLF(end) == nullptr, "search at the write boundary matched a CRLF");
+    buffer.retrieveUntil(first);
+    checkContent(buffer, data);
+
+    retrieveUntilInOtherTranslationUnit(buffer, first + 2);
+    const char* crlf = buffer.findCRLF();
+    check(crlf == buffer.peek() + binaryLine.size() && std::string(buffer.peek(), crlf) == binaryLine,
+          "binary line was cut at an isolated CR or embedded NUL");
+    buffer.retrieveUntil(crlf + 2);
+    crlf = buffer.findCRLF();
+    check(crlf == buffer.peek() + 4 && std::string(buffer.peek(), crlf) == "last",
+          "consuming one line did not leave the next line intact");
+    buffer.retrieveUntil(crlf + 2);
+    checkContent(buffer, body);
+    check(buffer.findCRLF() == nullptr, "unread body was mistaken for a line");
+    buffer.retrieveUntil(end);
+    check(buffer.readableBytes() == 0 && buffer.prependableBytes() == Buffer::kCheapPrepend,
+          "consuming through the write boundary did not reset the buffer");
 }
 
 static void test_read_fd() {
@@ -358,6 +414,16 @@ static void test_persistent_bounds_checks() {
         Buffer buffer;
         buffer.append(buffer.peek() - 1, 1);
     });
+
+    Buffer buffer(16);
+    buffer.append("abc", 3);
+    buffer.retrieve(1);
+    const char* end = buffer.peek() + buffer.readableBytes();
+    const char unrelated = '\0';
+    for (const char* invalid : {buffer.peek() - 1, end + 1, &unrelated}) {
+        expectAbort([&] { (void)buffer.findCRLF(invalid); });
+        expectAbort([&] { buffer.retrieveUntil(invalid); });
+    }
 }
 
 static void test_oversized_requests() {
@@ -391,12 +457,16 @@ static void test_copy_and_multiple_translation_units() {
     checkContent(copy, "ginal!");
     check(bufferConstantInOtherTranslationUnit() == &Buffer::kCheapPrepend,
           "constexpr constant has different addresses across translation units");
+    check(crlfConstantInOtherTranslationUnit() == &Buffer::kCRLF[0],
+          "CRLF constant has different addresses across translation units");
 }
 
 int main() {
     test_initial_sizes_and_strings();
     test_compaction_and_growth();
     test_self_append();
+    test_find_crlf();
+    test_retrieve_crlf_lines();
     test_read_fd();
     test_read_errors_and_preconditions();
     test_write_fd();

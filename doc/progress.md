@@ -22,12 +22,12 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | EventLoop | 基本实现完成 | 单线程事件循环、任务队列、eventfd 跨线程唤醒和退出、定时任务接口 |
 | EventLoopThread | 最小实现 | 延迟启动、初始化就绪同步、循环退出与线程回收 |
 | EventLoopThreadPool | 最小实现 | 工作循环管理、零线程回退、轮询分配和启动失败清理 |
-| Buffer | 最小实现 | 读写索引、自追加、容量检查及 fd 读写 |
+| Buffer | 最小实现 | 读写索引、自追加、容量检查、fd 读写、CRLF 查找与按指针消费 |
 | InetAddress | 已有实现 | IPv4 地址封装 |
 | Socket | 最小实现 | 独占 fd、绑定接入、本端及对端地址查询、自连接检查、写端关闭和常用选项 |
 | Acceptor | 最小实现 | 监听与接入、fd 交接、EMFILE 预留 fd 快速恢复及 EMFILE/ENFILE 冷却恢复 |
 | Connector | 最小实现 | IPv4 非阻塞拨号、fd 交接、退避重试、跨线程启停及所属 loop 重拨 |
-| TcpConnection | 最小实现 | 缓冲读写、跨线程发送、EOF 后输出排空、可选排空写停滞超时、半关闭、强制关闭与延迟强制关闭 |
+| TcpConnection | 最小实现 | 缓冲读写、跨线程发送、EOF 后输出排空、可选排空写停滞超时、半关闭、强制关闭与延迟强制关闭、连接上下文 |
 | TcpClient | 最小实现 | 管理单条客户端连接、跨线程控制、半关闭、可选断线重连及同步析构清理 |
 | TcpServer | 最小实现 | 接入分发、连接管理、回调和排空超时配置转交、异步停机与同步析构清理 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
@@ -65,6 +65,12 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-11-29 Buffer 行处理与 TcpConnection 上下文验证
+
+- `./scripts/test.sh -j 4` 全量回归 45/45 通过，含常规和 NDEBUG 多翻译单元专项。覆盖 CRLF 跨追加查找、逐行消费及指针越界检查，以及连接上下文的分片累加、下线读取、最后引用释放和错误线程断言。
+- Buffer 的常规和 NDEBUG 专项均以显式 `-O0` 编译、链接并运行通过，验证 `Buffer::kCRLF` 在不同翻译单元取址一致。
+- `./scripts/test_install.sh -j 4` 两种布局迁移后的四组 Debug/Release 独立使用方验证通过。
 
 2026-11-29 EchoClient 终端与流式回声验证
 

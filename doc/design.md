@@ -52,6 +52,8 @@
 
 - `vector<char>` 划分预留区、可读区和可写区，支持初始容量为 0 及独立复制。容量计算防止回绕，超大请求抛 std::length_error；retrieve、retrieveAsString、hasWritten 的长度约束使用 NETLIB_ASSERT，在 NDEBUG 下生效。
 - retrieveAllAsString 提取全部可读数据并复位索引。append 支持外部数据及可读区自追加，长度为 0 时允许空指针；搬移或扩容前保护自追加源数据。数据搬移或重新分配会使旧 peek 指针失效。
+- `findCRLF()` 从 `peek()` 查找首个 `\r\n`，`findCRLF(start)` 从指定位置查找。找到时返回指向 `\r` 的指针，找不到时返回 `nullptr`。查找限于可读区并保留全部字节，行内的 NUL 或单独的 CR、LF 按普通字节处理。
+- `retrieveUntil(end)` 消费 `[peek(), end)`。例如，用 `retrieveUntil(crlf + 2)` 消费一整行及其分隔符。`start` 和 `end` 必须来自当前缓冲区的 `[peek(), beginWrite()]`，两端均可取，范围检查在 NDEBUG 下仍有效。
 - readFd 与 writeFd 都在系统调用前检查 savedErrno 非空；仅失败时写回立即保存的 errno。失败和 EOF 不消费原有数据，成功及零字节操作不改写错误码输出。
 - readFd 使用 readv，返回 0 表示 EOF；writeFd 使用通用 write，成功时仅消费实际写出字节。重试与 fd 生命周期由调用方管理，writeFd 的 SIGPIPE 策略也由调用方负责；TcpConnection 使用 send(MSG_NOSIGNAL)。
 
@@ -96,6 +98,11 @@
 - 构造只要求 loop 非空，允许在其他线程创建；Connecting 状态尚未注册 Channel，可直接取消并析构。connectEstablished 在所属 I/O 线程设置状态、Channel tie 和读事件。
 - 连接与回调别名统一在 Callbacks.h；MessageCallback 参数为 `const TcpConnectionPtr&`、`Buffer*`、`Timestamp`。回调在发布连接前或所属 I/O 线程配置，不支持并发修改；连接上线、下线等可选回调先判空。
 - LT 读取遇到 EINTR、EAGAIN/EWOULDBLOCK 保留连接和读事件；其他错误使用 readFd 保存的原始 errno 记录并关闭，不用 SO_ERROR 替代该错误。正常数据及时间戳交给消息回调，EOF 按下述关闭约定处理。
+
+### 连接上下文
+
+- 每个连接带有默认空的 `std::any`，可存放可复制构造的协议状态。`setContext()` 移入新的值，传入 `std::any{}` 清空。`getContext()` 返回只读引用，`getMutableContext()` 返回指向 `std::any` 的指针。指针版 `std::any_cast<T>()` 可原地访问匹配的值，类型不匹配或上下文为空时返回 `nullptr`。覆盖或清空会使之前取得的值指针失效。
+- 上下文可在连接发布前串行配置，建立后及下线回调中只在所属 I/O loop 线程访问。关闭路径保留上下文供下线回调读取，最终随连接析构释放。上下文中的连接反向引用使用 `std::weak_ptr<TcpConnection>`，避免持有自身的 `TcpConnectionPtr` 形成循环引用。
 
 ### 发送
 

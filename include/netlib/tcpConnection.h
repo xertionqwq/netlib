@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <memory>
+#include <any>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -55,6 +56,20 @@ public:
     // 查看连接状态
     bool connected() const { return state_ == StateE::kConnected; }
     bool disconnected() const { return state_ == StateE::kDisconnected; }
+
+    // 发布前或在所属 I/O loop 线程访问。下线回调仍可读取上下文。
+    void setContext(std::any context) {
+        NETLIB_ASSERT(state_ == StateE::kConnecting || loop_->isInLoopTread());
+        context_ = std::move(context);
+    }
+    const std::any& getContext() const {
+        NETLIB_ASSERT(state_ == StateE::kConnecting || loop_->isInLoopTread());
+        return context_;
+    }
+    std::any* getMutableContext() {
+        NETLIB_ASSERT(state_ == StateE::kConnecting || loop_->isInLoopTread());
+        return &context_;
+    }
 
     // 空消息不发送；跨线程时复制消息并持有连接，实际执行时再次检查连接状态。
     void send(const void *message, size_t len);
@@ -158,6 +173,7 @@ private:
     // the Buffer, 读写缓冲区
     Buffer inputBuf_;  // 收缓冲区
     Buffer outputBuf_; // 发缓冲区
+    std::any context_; // 上层协议绑定的连接私有上下文（随连接析构释放，勿存自身强引用）
 
     // Callback, 设置的回调函数
     ConnectionCallback connectionCallback_;

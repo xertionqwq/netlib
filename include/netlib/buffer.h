@@ -3,6 +3,7 @@
 
 #include <sys/uio.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstring>
 #include <cerrno>
 #include <functional>
@@ -29,6 +30,7 @@ class Buffer {
 public:
     static constexpr size_t kCheapPrepend = 8;
     static constexpr size_t kInitialSize  = 1024;
+    static constexpr char kCRLF[] = "\r\n";
 
     explicit Buffer(size_t initialSize = kInitialSize)
         : buf_(initialBufferSize(initialSize)),
@@ -48,12 +50,29 @@ public:
     // 返回缓存区中可读的起始地址
     const char* peek() const { return begin() + readerIdx_; }
 
+    // 在可读区间查找首处 "\r\n"，找到返回指向 '\r' 的指针，未收齐一整行则返回 nullptr（不消费数据）
+    const char* findCRLF() const { return findCRLF(peek()); }
+    const char* findCRLF(const char* start) const {
+        const char* end = beginWrite();
+        const std::less<const char*> less;
+        NETLIB_ASSERT(!less(start, peek()) && !less(end, start));
+        const char* crlf = std::search(start, end, kCRLF, kCRLF + sizeof(kCRLF) - 1);
+        return crlf == end ? nullptr : crlf;
+    }
+
     void retrieve(size_t len) {
         NETLIB_ASSERT(len <= readableBytes());
         if (len < readableBytes())
             readerIdx_ += len;
         else
             retrieveAll();
+    }
+
+    // 消费 [peek(), end) 区间内的字节（常配合 retrieveUntil(crlf + 2) 划掉整行及 "\r\n"）
+    void retrieveUntil(const char* end) {
+        const std::less<const char*> less;
+        NETLIB_ASSERT(!less(end, peek()) && !less(beginWrite(), end));
+        retrieve(static_cast<size_t>(end - peek()));
     }
 
     void retrieveAll() { // 读完了, 指针复位用于重应用
