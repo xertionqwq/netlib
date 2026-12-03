@@ -1,5 +1,6 @@
 #include <netlib/tcpServer.h>
 #include <netlib/eventloopthread.h>
+#include <netlib/http/httpRequest.h>
 
 #include <chrono>
 #include <future>
@@ -11,6 +12,7 @@ static_assert(__cplusplus >= 201703L, "netlib must propagate C++17");
 
 netlib::EventLoop* peerCurrentLoop();
 std::string peerBuffer();
+netlib::http::HttpRequest peerRequest();
 
 namespace {
 
@@ -27,6 +29,9 @@ int main() {
         netlib::EventLoop base;
         require(peerCurrentLoop() == &base, "EventLoop state differs between translation units");
         require(peerBuffer() == std::string("a\0b", 3), "binary Buffer data changed");
+        auto request = peerRequest();
+        require(request.method() == netlib::http::Method::kGet && request.path() == "/health" &&
+                request.getHeader("hOsT") == "localhost", "installed HttpRequest fields changed");
 
         std::promise<bool> completed;
         auto ready = completed.get_future();
@@ -42,7 +47,7 @@ int main() {
             require(ready.get(), "worker EventLoop state differs between translation units");
         }
         require(peerCurrentLoop() == &base, "worker changed the control thread EventLoop");
-        std::cout << "installed netlib: C++17, multi-TU, Buffer and worker task passed\n";
+        std::cout << "installed netlib: C++17, multi-TU, Buffer, HttpRequest and worker task passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "installed netlib: " << error.what() << '\n';

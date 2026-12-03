@@ -43,7 +43,7 @@ done
 
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || usage_error '并行数必须是正整数'
 [[ $timeout =~ ^[1-9][0-9]*$ ]] || usage_error '超时必须是正整数'
-for command in cmake ctest mktemp cp mv rm cmp; do
+for command in cmake ctest mktemp cp mv rm cmp find; do
     command -v "$command" >/dev/null || {
         printf '缺少命令：%s\n' "$command" >&2
         exit 1
@@ -71,6 +71,11 @@ trap 'exit 143' TERM
 printf '安装验证目录：%s\n' "$work_dir"
 # 复制后再配置，避免使用方从仓库中意外获取头文件。
 cp -R -- "$repo_root/tests/install_consumer" "$work_dir/consumer"
+stage='收集公共头文件'
+header_root="$repo_root/include/netlib"
+header_list="$work_dir/public-headers"
+find "$header_root" -type f -name '*.h' -print0 > "$header_list"
+[[ -s $header_list ]] || { printf '未找到公共头文件。\n' >&2; exit 1; }
 
 check_consumer() {
     local prefix=$1 libdir=$2 consumer_build=$3 config=$4
@@ -119,9 +124,9 @@ for layout in standard custom; do
     DESTDIR= cmake --build "$package_build" --target install --config Debug --parallel "$jobs"
 
     stage="核对 $layout 安装产物"
-    for header in "$repo_root"/include/netlib/*.h; do
-        cmp -- "$header" "$prefix/$includedir/netlib/${header##*/}"
-    done
+    while IFS= read -r -d '' header; do
+        cmp -- "$header" "$prefix/$includedir/netlib/${header#"$header_root/"}"
+    done < "$header_list"
     for config_name in netlibConfig.cmake netlibTargets.cmake; do
         config_file="$prefix/$libdir/cmake/netlib/$config_name"
         [[ -f $config_file ]] || { printf '缺少安装配置：%s\n' "$config_file" >&2; exit 1; }

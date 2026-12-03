@@ -166,3 +166,14 @@
 - 客户端析构使排队的拨号请求失效，同步取消退避、关闭在途 fd 并摘除活动连接的 Channel。保留的 `TcpConnectionPtr` 可延长已交接 fd 的寿命，最后一个引用释放时关闭 fd。EventLoop 销毁后，这些引用仅可用于查询无需访问 loop 的状态或释放。
 
 源码见 [tcpClient.h](../include/netlib/tcpClient.h)。
+
+## HTTP
+
+### HttpRequest
+
+`netlib::http::HttpRequest` 是拥有自身数据的值类型，支持拷贝和移动。跨线程共享同一对象时由调用方同步。`swap()` 交换所有字段，`reset()` 恢复默认值，供 Keep-Alive 连接解析下一条请求时复用。源码见 [httpRequest.h](../include/netlib/http/httpRequest.h)。
+
+- `Method` 与 `Version` 可通过命名空间或 `HttpRequest` 访问。默认方法为 `kInvalid`，版本为 `kUnknown`。`setMethod()` 区分大小写，识别 GET、POST、HEAD、PUT、DELETE，设置失败时将方法恢复为 `kInvalid`。版本字符串对应 HTTP/1.0、HTTP/1.1 和 `UNKNOWN`。
+- 路径和查询串分别保存，`setQuery()` 去掉一个可选的前导 `?`，其余字节原样存储。接收时间默认无效。消息体按 `std::string`、`std::string_view` 或显式地址与长度传递时保留内嵌 `\0`，单参数 C 字符串重载以 NUL 为结束符。
+- 指针区间采用 `[start, end)`，调用方须保证指针来自同一有效字符区间。`addHeader(start, colon, end)` 的分隔位置须位于区间内。`NETLIB_ASSERT` 在 NDEBUG 下也检查区间顺序，分隔位置的字符不是 `:` 时返回 `false`。
+- 字段名须为非空 HTTP token。头值裁剪首尾空格和 Tab，保留内部 Tab 与 `0x80..0xFF`，拒绝其余 ASCII 控制字节和 `0x7F`。校验失败时原字典保持不变。ASCII 大小写无关的透明比较器允许使用 `std::string_view` 直接查找，`getHeader()` 返回值副本，`hasHeader()` 区分缺失和空值。字段名保留首次插入时的拼写。同名值按添加顺序拼接，`Cookie` 使用 `; `，其余字段使用 `, `。后续解析层负责请求定界及各字段的语义与重复限制。字段语法与普通字段合并规则见 [RFC 9110 §5](https://www.rfc-editor.org/rfc/rfc9110.html#section-5)。

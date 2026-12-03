@@ -36,6 +36,7 @@ ctest -R '^test_log(_ndebug)?$' --output-on-failure
 ctest -R '^test_timer(queue)?(_ndebug)?$' --output-on-failure
 ctest -R '^test_net$' --output-on-failure
 ctest -R '^test_buffer(_ndebug)?$' --output-on-failure
+ctest -R '^test_httprequest(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpconnection(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
@@ -56,6 +57,8 @@ Timer 专项覆盖 Timestamp 的微秒存储、亚秒差值与加减、64 位格
 Socket 专项使用真实回环 TCP 连接验证两端地址、自连接检测和 `getpeername` 错误上下文。Connector 专项验证真实回环拨号、fd 交接后立即注册新 Channel 收发、无回调时关闭，以及拒连后启动监听并重拨。故障注入补充同步拒连、独立 HUP、ERR 与写就绪同批、fd 耗尽、自连接、地址查询失败和硬错误。生命周期用例覆盖跨线程与同批事件内停止、重启、退避复位及到期批次内安全析构。两组均包含常规和 NDEBUG 多翻译单元测试。参见 [Socket 专项](../tests/test_socket.cpp) 和 [Connector 专项](../tests/test_connector.cpp)。
 
 TcpClient 专项通过真实回环验证与 TcpServer 的二进制收发、跨线程发送、半关闭后读取回包及默认输入消费。重连用例覆盖晚启动服务端、被动断线、手动重拨、旧连接尚在半关闭时重拨及停止重连。其余用例以停止读取的 TCP 对端验证排空超时，用注册故障验证建立回滚，并覆盖在途拨号、退避和已连接时同步析构以及错误线程断言。专项包含常规和 NDEBUG 多翻译单元测试。见 [TcpClient 专项](../tests/test_tcpclient.cpp)。
+
+HttpRequest 的常规和 NDEBUG 专项跨翻译单元验证构造、修改与读取。用例覆盖方法与版本映射、路径和查询串、二进制消息体、时间戳、头字段合法性与同名拼接，以及拷贝、移动、交换和复用。指针范围错误在子进程中验证 `SIGABRT`。见 [HttpRequest 专项](../tests/http/test_httprequest.cpp)。
 
 ## 回声示例与验证范围
 
@@ -98,9 +101,9 @@ scripts/test_install.sh --keep
 scripts/test_install.sh --help
 ```
 
-[test_install.sh](../scripts/test_install.sh) 在 `TMPDIR`（默认 `/tmp`）创建独占临时目录，复制 [独立使用方](../tests/install_consumer/)，关闭库自身测试与示例后安装。脚本核对公共头文件和导出配置，再迁移含空格的安装前缀，验证标准 `include/lib` 与自定义 `headers/lib64` 两种布局的 Debug/Release 构建运行。
+[test_install.sh](../scripts/test_install.sh) 在 `TMPDIR`（默认 `/tmp`）创建独占临时目录，复制 [独立使用方](../tests/install_consumer/)，关闭库自身测试与示例后安装。脚本按相对路径递归比对 `include/netlib/` 下的公共头文件，并核对导出配置。随后迁移含空格的安装前缀，验证标准 `include/lib` 与自定义 `headers/lib64` 两种布局的 Debug/Release 构建运行。
 
-标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer 与真实工作线程任务；关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
+标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`<netlib/http/httpRequest.h>` 与真实工作线程任务。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
 
 每项使用方测试默认超时 10 秒，可用 `--timeout N` 修改；并行数规则与日常脚本一致。安装与接入命令见 [install.md](install.md)。
 
