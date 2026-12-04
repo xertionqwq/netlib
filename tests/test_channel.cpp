@@ -228,6 +228,21 @@ static void test_terminal_callbacks() {
     channel.handleEvent(Timestamp{});
     check(calls == "C", "terminal HUP continued to other callbacks");
 
+    // 未绑定 closeCallback_ 时，EPOLLHUP 不应吞掉后续的 EPOLLERR/EPOLLOUT 通知。
+    calls.clear();
+    channel.setCloseCallback({});
+    channel.enableWriting();
+    channel.set_revents(EPOLLHUP | EPOLLERR | EPOLLOUT);
+    channel.handleEvent(Timestamp{});
+    check(calls == "E", "unset closeCallback swallowed EPOLLERR");
+
+    calls.clear();
+    channel.setErrorCallback({});
+    channel.enableWriting();
+    channel.set_revents(EPOLLHUP | EPOLLOUT);
+    channel.handleEvent(Timestamp{});
+    check(calls == "W", "unset closeCallback swallowed EPOLLOUT");
+
     calls.clear();
     channel.enableReading();
     channel.set_revents(EPOLLRDHUP);

@@ -25,6 +25,7 @@
 - runInLoop 在所属线程可立即执行，queueInLoop 始终排队。quit 请求结束循环，不承诺排空全部待办任务；对象清理不能依赖循环退出后继续执行队列。
 - runAt 在给定的 Timestamp 调度单次任务，runAfter 按 double 秒延迟调度单次任务，runEvery 按正的 double 秒间隔调度重复任务。三个接口返回 TimerId，交回同一个 EventLoop 的 cancel 取消。调度与取消支持跨线程调用，回调在所属 loop 线程执行。
 - Channel::tie 保存弱引用，在整个事件回调分发期间取得强引用保护；禁用事件后仍需移除 Channel，再销毁它。Poller 仅借用 Channel 指针，不释放对象或关闭 fd。
+- Channel 按 `EPOLLHUP`（无 `EPOLLIN` 且已配置关闭回调时接管并返回）、`EPOLLERR`、`EPOLLIN/EPOLLPRI/EPOLLRDHUP`、`EPOLLOUT` 顺序分发；若前序回调取消全部关注，后续回调跳过，未配置关闭回调时 `EPOLLHUP` 继续向后分发。
 - EPollPoller 与 Poller 基类分离，当前默认工厂只提供 epoll；请求不支持的后端会报告错误。
 
 ## 线程封装
@@ -117,8 +118,10 @@
 |---|---|
 | 本端 shutdown | 停止接受新发送，已有输出排空后关闭写端，继续读取对端数据 |
 | 对端 EOF | 取消读事件并拒绝新发送，排空已有输出后关闭写端并通知关闭 |
-| forceClose / 致命读写错误 | 不等待输出排空，进入关闭流程 |
+| forceClose / 致命读写与套接字错误 | 不等待输出排空，直接进入关闭流程（不调用 `shutdownWrite()`） |
 | forceCloseWithDelay | 正延迟保留当前状态，到期后按 forceClose 处理 |
+
+- `handleError()` 通过 `SO_ERROR` 记录底层套接字错误；当 `SO_ERROR != 0`（如对端发送 TCP `RST` 触发 `ECONNRESET`）时直接调用 `handleClose()` 结束连接，避免已被清除错误的 socket 在后续读事件中返回 `0` 而误走 EOF 排空与 `shutdownWrite()`。
 
 - shutdown 用 CAS 将 Connected 转为 Disconnecting，避免覆盖 Disconnected；跨线程任务持有连接，执行时重新检查状态。shutdownInLoop 在输出为空且无写事件时最多请求一次 shutdownWrite；本端先 shutdown 后再收到 EOF 也不会重复请求。
 - EOF 后停止重复读取；输出排空时先请求 FIN，再调用 handleClose，即使外部仍持有连接也能观察到 FIN。

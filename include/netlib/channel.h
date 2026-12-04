@@ -154,10 +154,10 @@ inline void Channel::handleEventWithGuard(Timestamp receiveTime) {
         bool& handling;
         ~HandlingGuard() { handling = false; }
     } guard{eventHandling_};
-    // HUP 伴随可读事件时，先消费剩余数据；RDHUP 交给读回调处理 EOF
-    if ((revents_ & EPOLLHUP) && !(revents_ & EPOLLIN)) {
-        if (closeCallback_)
-            closeCallback_();
+    // HUP 伴随可读事件时，先消费剩余数据；RDHUP 交给读回调处理 EOF。
+    // 仅在配置了 closeCallback_ 时由其接管并返回，避免未绑关闭回调时吞掉 EPOLLERR/EPOLLOUT。
+    if ((revents_ & EPOLLHUP) && !(revents_ & EPOLLIN) && closeCallback_) {
+        closeCallback_();
         return;
     } // time to close
     if (revents_ & EPOLLERR) {

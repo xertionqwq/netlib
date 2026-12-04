@@ -1117,6 +1117,86 @@ void test_callbacks_release_last_owner() {
     }
 }
 
+void test_peer_rst_closes_without_shutdown_write() {
+    for (bool withPendingOutput : {false, true}) {
+        const int listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+        check(listenFd >= 0, "RST test listen socket failed");
+        Socket listener(listenFd);
+        listener.bindAddress(InetAddress("127.0.0.1", 0));
+        listener.listen();
+        const InetAddress addr(Socket::getLocalAddr(listener.fd()));
+
+        int clientFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        check(clientFd >= 0, "RST test client socket failed");
+        check(::connect(clientFd, reinterpret_cast<const sockaddr*>(&addr.addr()), addr.size()) == 0,
+              "RST test loopback connect failed");
+
+        InetAddress peerAddr(0);
+        int serverFd = -1;
+        for (int attempt = 0; attempt < 20 && serverFd < 0; ++attempt) {
+            serverFd = listener.accept(&peerAddr);
+            if (serverFd < 0 && errno == EAGAIN) {
+                pollfd entry{listener.fd(), POLLIN, 0};
+                ::poll(&entry, 1, 50);
+            }
+        }
+        check(serverFd >= 0, "RST test accept failed");
+
+        EventLoop loop;
+        io = IoProbe{};
+        io.fd = serverFd;
+        io.owner = std::this_thread::get_id();
+        TcpConnectionPtr conn = makeTcpConnectionInOtherTranslationUnit(&loop, serverFd);
+
+        int down = 0, closed = 0;
+        bool timedOut = false;
+        conn->setConnectionCallback([&](const TcpConnectionPtr& c) {
+            if (c->disconnected())
+                ++down;
+        });
+        conn->setCloseCallback([&](const TcpConnectionPtr&) {
+            ++closed;
+            loop.quit();
+        });
+        conn->connectEstablished();
+        if (withPendingOutput) {
+            io.blockSends = true;
+            conn->send("pending-before-rst");
+        }
+
+        // 用 SO_LINGER{1, 0} 强发真实 TCP RST，模拟客户端强退。
+        const linger rst{1, 0};
+        check(::setsockopt(clientFd, SOL_SOCKET, SO_LINGER, &rst, sizeof rst) == 0,
+              "RST test setsockopt SO_LINGER failed");
+        ::close(clientFd);
+        clientFd = -1;
+
+        std::string captured;
+        {
+            LogCapture logs;
+            const auto watchdog = loop.runAfter(2.0, [&] { timedOut = true; loop.quit(); });
+            loop.loop();
+            loop.cancel(watchdog);
+            captured = logs.finish();
+        }
+
+        check(!timedOut && conn->disconnected() && down == 1 && closed == 1,
+              "peer RST did not close connection immediately");
+        check(io.shutdowns == 0 && io.reads == 0,
+              "peer RST fell through to handleRead or shutdownWrite");
+        check(captured.find("SO_ERROR=" + std::to_string(ECONNRESET)) != std::string::npos,
+              "peer RST did not log ECONNRESET");
+        check(captured.find("shutdownWrite") == std::string::npos &&
+              captured.find("\n\n") == std::string::npos,
+              "peer RST logged spurious shutdownWrite or extra blank line");
+
+        conn->setConnectionCallback({});
+        conn->connectDestroyed();
+        conn.reset();
+        io.fd = -1;
+    }
+}
+
 void test_concurrent_close_keeps_terminal_state() {
     for (int iteration = 0; iteration < 16; ++iteration) {
         Fixture f;
@@ -1181,6 +1261,7 @@ int main() {
         {"write_drain_progress_and_half_close", test_write_drain_progress_and_half_close},
         {"write_drain_timeout_configuration", test_write_drain_timeout_configuration},
         {"callbacks_release_last_owner", test_callbacks_release_last_owner},
+        {"peer_rst_closes_without_shutdown_write", test_peer_rst_closes_without_shutdown_write},
         {"concurrent_close_keeps_terminal_state", test_concurrent_close_keeps_terminal_state},
     };
     for (const auto& test : tests) {

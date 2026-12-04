@@ -223,7 +223,7 @@ inline TcpConnection::TcpConnection(EventLoop *loop,
 
     NETLIB_LOG_DEBUG << "TcpConnection::ctor["
                      << name_ << "] at " << this
-                     << " fd=" << socket_->fd() << '\n';
+                     << " fd=" << socket_->fd();
     socket_->setKeepAlive(true);
 }
 
@@ -231,7 +231,7 @@ inline TcpConnection::~TcpConnection() {
     NETLIB_LOG_DEBUG << "TcpConnection::dtor["
                         << name_ << "] at " << this
                         << " fd=" << channel_->fd()
-                        << " state=" << enumToStr() << '\n';
+                        << " state=" << enumToStr();
     // 尚未建立的连接没有注册 Channel，可在构造线程中直接取消。
     NETLIB_ASSERT(state_ == StateE::kDisconnected || state_ == StateE::kConnecting);
 }
@@ -310,7 +310,7 @@ inline void TcpConnection::handleClose() {
         return;
     NETLIB_LOG_INFO << "TcpConnection::handleClose() "
                     << "fd=" << channel_->fd()
-                    << " state=" << enumToStr() << '\n';
+                    << " state=" << enumToStr();
     // assert(state_ == StateE::kConnected);
     channel_->disableAll(); // 取消感兴趣事件
     channel_->remove(); // 从 poller 上注销
@@ -326,9 +326,13 @@ inline void TcpConnection::handleClose() {
 
 inline void TcpConnection::handleError() {
     loop_->assertInLoopThread();
-    int err = Socket::getSocketError(channel_->fd());
+    const int err = Socket::getSocketError(channel_->fd());
     NETLIB_LOG_ERROR << "TcpConnection::handleError [" << name_
-                     << "] - SO_ERROR=" << err << '\n';
+                     << "] - SO_ERROR=" << err;
+    // getsockopt(SO_ERROR) 会清除内核挂起的异步错误（如对端 RST 带来的 ECONNRESET）；
+    // 发现非零底层错误时直接关闭连接，避免后续 handleRead 读到 0 将其误判为对端 FIN 去排空或调用 shutdownWrite
+    if (err != 0)
+        handleClose();
 }
 
 // 连接建立
