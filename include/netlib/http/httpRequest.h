@@ -1,7 +1,6 @@
 #ifndef NETLIB_HTTPREQUEST_H
 #define NETLIB_HTTPREQUEST_H
 
-#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -9,6 +8,7 @@
 #include <string_view>
 #include <utility>
 
+#include "netlib/http/detail/headerFields.h"
 #include "netlib/log.h"
 #include "netlib/timestamp.h"
 
@@ -16,25 +16,6 @@ namespace netlib::http {
 
 enum class Method { kInvalid, kGet, kPost, kHead, kPut, kDelete };
 enum class Version { kUnknown, kHttp10, kHttp11 };
-
-namespace detail {
-
-inline unsigned char asciiLower(unsigned char byte) {
-    return byte >= 'A' && byte <= 'Z'
-        ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
-}
-
-// ASCII 大小写无关透明比较器：支持直接用 std::string_view 查找 HeaderMap，零临时 string 分配
-struct CaseInsensitiveLess {
-    using is_transparent = void;
-
-    bool operator()(std::string_view left, std::string_view right) const {
-        return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
-            [](unsigned char a, unsigned char b) { return asciiLower(a) < asciiLower(b); });
-    }
-};
-
-} // namespace detail
 
 class HttpRequest {
     /*
@@ -90,8 +71,6 @@ public:
 
 private:
     static std::string_view viewFromRange(const char* start, const char* end); // 校验指针区间并构造视图
-    static bool isTokenChar(unsigned char byte);                               // 校验 RFC 9110 字段名合法字符
-    static std::string_view trimOWS(std::string_view value);                   // 剥离头值首尾空格与 Tab
 
 private:
     Method method_ = Method::kInvalid;    // 请求方法（默认非法态）
@@ -190,30 +169,14 @@ inline void HttpRequest::appendBody(const char* data, std::size_t len) {
     body_.append(data, len);
 }
 
-inline bool HttpRequest::isTokenChar(unsigned char byte) {
-    const unsigned char lower = detail::asciiLower(byte);
-    return (lower >= 'a' && lower <= 'z') || (byte >= '0' && byte <= '9') ||
-           std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(byte)) != std::string_view::npos;
-}
-
-inline std::string_view HttpRequest::trimOWS(std::string_view value) {
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-        value.remove_prefix(1);
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
-        value.remove_suffix(1);
-    return value;
-}
-
 inline bool HttpRequest::addHeader(std::string_view field, std::string_view value) {
     // 第一关：字段名必须非空且全为合法 token 字符（拦截 "Host : a" 等冒号前带空格的走私畸形头）
-    if (field.empty() || !std::all_of(field.begin(), field.end(), isTokenChar))
+    if (!detail::isFieldName(field))
         return false;
 
     // 第二关：剥离首尾空格与 Tab 后，拒绝内嵌 NUL/CR/LF 或其他控制字符（保留内部 Tab 与 UTF-8/obs-text）
-    value = trimOWS(value);
-    if (std::any_of(value.begin(), value.end(), [](unsigned char byte) {
-            return (byte < 0x20 && byte != '\t') || byte == 0x7f;
-        }))
+    value = detail::trimOWS(value);
+    if (detail::hasInvalidFieldByte(value))
         return false;
 
     // 第三关：写入或按 RFC 9110 §5.3 合并同名请求头
@@ -223,8 +186,7 @@ inline bool HttpRequest::addHeader(std::string_view field, std::string_view valu
         headers_.emplace(field, value);
     } else {
         // 2. 已存在同名字段：Cookie 例外用 "; " 拼接，其余字段统一用 ", " 拼接
-        const detail::CaseInsensitiveLess less;
-        const bool isCookie = !less(field, "Cookie") && !less("Cookie", field);
+        const bool isCookie = detail::asciiCaseEqual(field, "Cookie");
         std::string suffix = isCookie ? "; " : ", ";
         // value 可能正指向 existing->second 自身内存，先拼好独立 suffix 再追加，防扩容悬空
         suffix.append(value);

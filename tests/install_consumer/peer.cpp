@@ -2,6 +2,7 @@
 #include <netlib/eventloopthread.h>
 #include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
+#include <netlib/http/httpResponse.h>
 
 #include <string>
 
@@ -26,4 +27,12 @@ netlib::http::HttpRequest peerRequest() {
 bool parsePeerHttpStart(netlib::http::HttpContext& context, netlib::Buffer& input) {
     input.append("POST /echo?q=x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\na");
     return context.parseRequest(&input, netlib::Timestamp(1));
+}
+
+netlib::http::HttpResponse peerResponse() {
+    netlib::http::HttpResponse response(true);
+    response.setStatusCode(netlib::http::StatusCode::k201Created);
+    response.setContentType("application/octet-stream");
+    response.setBody("o\0k", 3);
+    return response;
 }

@@ -2,6 +2,7 @@
 #include <netlib/eventloopthread.h>
 #include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
+#include <netlib/http/httpResponse.h>
 
 #include <chrono>
 #include <future>
@@ -15,6 +16,7 @@ netlib::EventLoop* peerCurrentLoop();
 std::string peerBuffer();
 netlib::http::HttpRequest peerRequest();
 bool parsePeerHttpStart(netlib::http::HttpContext& context, netlib::Buffer& input);
+netlib::http::HttpResponse peerResponse();
 
 namespace {
 
@@ -44,6 +46,14 @@ int main() {
                 context.request().path() == "/echo" && context.request().query() == "q=x" &&
                 context.request().body() == std::string("a\0b", 3) &&
                 context.request().receiveTime() == netlib::Timestamp(1), "installed HttpContext lost request data");
+
+        const auto response = peerResponse();
+        netlib::Buffer output;
+        response.appendToBuffer(&output);
+        const std::string expected = std::string("HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 3\r\n"
+                                                 "Content-Type: application/octet-stream\r\n\r\n") +
+                                     std::string("o\0k", 3);
+        require(output.retrieveAllAsString() == expected, "installed HttpResponse changed serialized bytes");
 
         std::promise<bool> completed;
         auto ready = completed.get_future();

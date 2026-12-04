@@ -187,3 +187,12 @@
 - `Transfer-Encoding` 当前一律拒绝。缺少 `Content-Length` 时消息体长度为零。存在时须是可表示为 `std::size_t` 的纯十进制数字，借此拒绝合并后的重复值。消息体按实际到达的字节追加，声明长度只用于校验和计算剩余字节。
 - `HttpContext::Limits` 默认限制单行 8192 字节（不含 CRLF）、头部 128 个非空行、消息体 64 MiB。行完整时核对 CRLF 前的字节数，未见 CRLF 时为可能待配对的 CR 保留一个额外字节。`maxBodySize` 为零时只接受空消息体。
 - 每次解析只消费一条请求，流水线中的后续字节留在 `Buffer`。处理当前请求后调用 `reset()` 清空请求、计数及错误状态，保留配置上限，再用同一个 `Buffer` 解析下一条。
+
+### HttpResponse
+
+`netlib::http::HttpResponse` 是可拷贝、可移动的 HTTP/1.1 响应值类型。`swap()` 交换全部字段，`reset(close)` 清空状态码、短语、头字段及消息体，并重新设置连接关闭标记。连接关闭标记默认为 `false`，由调用方据此安排实际连接收尾。源码见 [httpResponse.h](../include/netlib/http/httpResponse.h)。
+
+- 初始状态码为 `kUnknown`。`setStatusCode()` 同步恢复该状态码的默认短语，自定义短语可通过 `setStatusMessage()` 设置。短语允许空值、Tab 和 obs-text，遇到其他 ASCII 控制字节或 `0x7F` 时返回 `false` 并保留原值。状态行语法见 [RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)。
+- 响应头与请求头共用字段名校验、OWS 裁剪和控制字节检查。`setHeader()` 大小写无关地替换所有同名条目，`addHeader()` 按添加顺序保留同名条目，例如多行 `Set-Cookie`。`getHeader()` 返回第一条，`getHeaders()` 返回全部，`removeHeader()` 删除全部并返回条数。`Connection`、`Content-Length` 和 `Transfer-Encoding` 由序列化规则管理，手动设置或追加这些头会返回 `false`。
+- `appendToBuffer()` 要求非空 `Buffer` 及 `100..599` 的状态码，检查在 NDEBUG 下也生效。输出追加到现有数据之后，包含状态行、`Connection`、按需生成的 `Content-Length`、用户头和空行。消息体接口按字节存储，保留内嵌 `\0`。
+- 对有正文的状态，`Content-Length` 始终取 `body().size()`，包括空正文和 `Connection: close`。`headOnly` 为 `true` 时保留正常响应的长度并省略正文。`1xx`、`204` 和 `304` 均省略自动长度和正文，仍输出用户头。定界规则见 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)。
