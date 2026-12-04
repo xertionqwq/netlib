@@ -40,6 +40,7 @@ ctest -R '^test_httprequest(_ndebug)?$' --output-on-failure
 ctest -R '^test_httpcontext(_ndebug)?$' --output-on-failure
 ctest -R '^test_httpresponse(_ndebug)?$' --output-on-failure
 ctest -R '^test_httpserver(_ndebug)?$' --output-on-failure
+ctest -R '^test_http_server_(support(_ndebug)?|process)$' --output-on-failure
 ctest -R '^test_tcpconnection(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
@@ -68,6 +69,18 @@ HttpContext 的常规和 NDEBUG 专项跨翻译单元驱动存于 `std::any` 的
 HttpResponse 的常规和 NDEBUG 专项跨翻译单元验证响应构造与报文序列化。用例覆盖默认与自定义状态短语、覆盖与多行同名头、自引用覆盖安全、受管与非法头拦截、二进制消息体、`HEAD` 与 `1xx`/`204`/`304` 边界，以及非法状态码和空指针断言。见 [HttpResponse 专项](../tests/http/test_httpresponse.cpp)。
 
 HttpServer 的常规和 NDEBUG 多翻译单元专项使用 `127.0.0.1:0` 绑定临时端口。用例覆盖路由、HEAD、404/405、长短连接、分片和流水线、400/500 容错，以及两工作线程的多客户端收发和带期限停机。 [HttpServer 专项](../tests/http/test_httpserver.cpp)
+
+## HTTP 示例与验证范围
+
+```sh
+scripts/test.sh -R '^test_http_server_(support(_ndebug)?|process)$'
+build/http_server --help
+build/http_server --port 0 --threads 2 --stop-timeout 0.5
+```
+
+`test_http_server_support` 和 `test_http_server_support_ndebug` 检查命令行边界，并通过真实回环 TCP 验证首页和 HEAD、固定文本、JSON、带查询串的二进制回显、ETag 条件请求、多行 Cookie、204、404 和 405。信号用例保持客户端写端打开，分别验证首个信号等待停机期限、第二个信号提前退出，以及退出后恢复信号屏蔽字。 [进程内测试](../tests/http/test_http_server_support.cpp)
+
+同时启用测试和示例时，`test_http_server_process` 启动真实 `http_server`，检查帮助和错误退出码，从 READY 读取临时端口并复用连接发送 HTTP 请求。发送 SIGINT 后检查 STOPPED 与退出码，异常路径强制回收子进程。支持测试的 CTest 超时为 20 秒，子进程测试为 25 秒。 [子进程测试](../tests/http/test_http_server_process.cpp) · [curl 与 wrk 用法](../README.md#快速运行-http-示例)
 
 ## 回声示例与验证范围
 
@@ -115,6 +128,8 @@ scripts/test_install.sh --help
 标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`HttpRequest`、`HttpContext` 分片解析、`HttpResponse` 序列化和真实工作线程任务。`HttpServer` 消费验证跨翻译单元配置路由，在回环地址验证请求、响应和异步停机，因此运行安装脚本也需要本地 TCP 监听和连接权限。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
 
 每项使用方测试默认超时 10 秒，可用 `--timeout N` 修改；并行数规则与日常脚本一致。安装与接入命令见 [install.md](install.md)。
+
+`examples/http_server.h` 属于示例支持代码，公共安装规则仅从 `include/netlib/` 收集头文件。安装后的 HTTP 服务端接口使用 `<netlib/http/httpServer.h>`。
 
 ## 失败与现场保留
 

@@ -60,6 +60,8 @@ netlib/
 │       ├── httpResponse.h        # HTTP/1.1 响应值类型与报文序列化
 │       └── httpServer.h          # HTTP/1.1 服务端、路由与连接策略
 ├── examples/
+│   ├── http_server.cpp           # HTTP/1.1 演示服务端入口
+│   ├── http_server.h             # 演示路由、命令行参数与信号停机
 │   ├── echo_server.cpp           # 回声服务器入口
 │   ├── echo_server.h             # 回声服务器配置与回显回调
 │   ├── echo_client.cpp           # 单连接终端与流式回声客户端入口
@@ -88,6 +90,31 @@ netlib/
 ├── AGENTS.md                     # 通用协作与代码约定
 └── CLAUDE.md                     # 读取通用约定的入口
 ```
+
+## 快速运行 HTTP 示例
+
+在仓库根目录构建并启动示例。
+
+```sh
+cmake -S . -B build/http-demo -DCMAKE_BUILD_TYPE=Release \
+    -DNETLIB_BUILD_EXAMPLES=ON -DNETLIB_BUILD_TESTS=OFF
+cmake --build build/http-demo --target http_server -j 4
+./build/http-demo/http_server --port 8080 --threads 3 --stop-timeout 0.5
+```
+
+看到 `READY 0.0.0.0:8080` 后，在浏览器打开 `http://127.0.0.1:8080/`，或从另一个终端发起请求。
+
+```sh
+curl -I http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/health
+curl -i -H 'If-None-Match: W/"netlib-demo-v1"' http://127.0.0.1:8080/cache
+printf 'a\000b' | curl -H 'Content-Type: application/octet-stream' --data-binary @- 'http://127.0.0.1:8080/echo?q=demo' > echo.bin
+wrk -t2 -c64 -d10s http://127.0.0.1:8080/ping
+```
+
+`/ping` 返回固定的 `pong`，`/cookie` 发出两条 `Set-Cookie` 并在刷新时回显浏览器提交的 Cookie。端口、工作线程和停机等待上限分别默认 `8080`、`3`、`0.5` 秒。`--port 0` 由系统分配端口，连接时使用 READY 公布的实际端口。`--threads 0` 使用主循环，`--help` 查看用法。
+
+首次 `SIGINT` 或 `SIGTERM` 关闭监听，并在 `--stop-timeout` 期限内排空待发响应。到期、再次收到信号或超时为 `0` 时强制清理。程序清理后输出 `STOPPED`。 [示例入口](examples/http_server.cpp) · [路由实现](examples/http_server.h)
 
 ## 快速运行回声服务器
 

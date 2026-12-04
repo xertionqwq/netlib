@@ -88,6 +88,14 @@ if(NETLIB_BUILD_TESTS)
     endforeach()
     target_compile_definitions(test_httpserver_ndebug PRIVATE NDEBUG)
 
+    foreach(http_demo_target IN ITEMS test_http_server_support test_http_server_support_ndebug)
+        add_executable(${http_demo_target} tests/http/test_http_server_support.cpp)
+        target_link_libraries(${http_demo_target} PRIVATE netlib)
+        add_test(NAME ${http_demo_target} COMMAND ${http_demo_target})
+        set_tests_properties(${http_demo_target} PROPERTIES TIMEOUT 20)
+    endforeach()
+    target_compile_definitions(test_http_server_support_ndebug PRIVATE NDEBUG)
+
     foreach(connection_target IN ITEMS test_tcpconnection test_tcpconnection_ndebug)
         add_executable(${connection_target} tests/test_tcpconnection.cpp tests/test_tcpconnection_peer.cpp)
         target_link_libraries(${connection_target} PRIVATE netlib)
@@ -280,6 +288,9 @@ if(NETLIB_BUILD_EXAMPLES)
     add_executable(echo_server examples/echo_server.cpp)
     target_link_libraries(echo_server PRIVATE netlib)
 
+    add_executable(http_server examples/http_server.cpp)
+    target_link_libraries(http_server PRIVATE netlib)
+
     add_executable(echo_client examples/echo_client.cpp)
     target_link_libraries(echo_client PRIVATE netlib)
 
@@ -292,6 +303,12 @@ if(NETLIB_BUILD_EXAMPLES)
         add_dependencies(test_echo_process echo_server)
         add_test(NAME test_echo_process COMMAND test_echo_process $<TARGET_FILE:echo_server>)
         set_tests_properties(test_echo_process PROPERTIES TIMEOUT 30)
+
+        add_executable(test_http_server_process tests/http/test_http_server_process.cpp)
+        target_link_libraries(test_http_server_process PRIVATE netlib)
+        add_dependencies(test_http_server_process http_server)
+        add_test(NAME test_http_server_process COMMAND test_http_server_process $<TARGET_FILE:http_server>)
+        set_tests_properties(test_http_server_process PROPERTIES TIMEOUT 25)
 
         add_executable(test_echo_client_process tests/test_echo_client_process.cpp)
         target_link_libraries(test_echo_client_process PRIVATE netlib)
