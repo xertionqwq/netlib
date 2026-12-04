@@ -3,6 +3,8 @@
 #include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
 #include <netlib/http/httpResponse.h>
+#include <netlib/http/httpServer.h>
+#include <netlib/tcpClient.h>
 
 #include <chrono>
 #include <future>
@@ -17,12 +19,42 @@ std::string peerBuffer();
 netlib::http::HttpRequest peerRequest();
 bool parsePeerHttpStart(netlib::http::HttpContext& context, netlib::Buffer& input);
 netlib::http::HttpResponse peerResponse();
+void configurePeerHttpServer(netlib::http::HttpServer& server);
 
 namespace {
 
 void require(bool condition, const char* message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void checkHttpServer(netlib::EventLoop& base) {
+    std::string wire;
+    bool stopped = false;
+    netlib::http::HttpServer server(&base, netlib::InetAddress("127.0.0.1", 0), "installed-http");
+    configurePeerHttpServer(server);
+    server.start();
+    netlib::TcpClient client(&base, server.listenAddress(), "installed-http-client");
+    client.setConnectionCallback([&](const netlib::TcpConnectionPtr& conn) {
+        if (conn->connected()) {
+            conn->send("GET /installed?q=ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        } else {
+            server.stop(0.5, [&] {
+                stopped = base.isInLoopTread();
+                base.quit();
+            });
+        }
+    });
+    client.setMessageCallback([&](const netlib::TcpConnectionPtr&, netlib::Buffer* buf, netlib::Timestamp) {
+        wire += buf->retrieveAllAsString();
+    });
+    auto watchdog = base.runAfter(3.0, [&] { base.quit(); });
+    client.connect();
+    base.loop();
+    base.cancel(watchdog);
+    require(stopped, "installed HttpServer stop callback did not run on the base loop");
+    require(wire == "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nq=ok",
+            "installed HttpServer did not serve the configured route");
 }
 
 } // namespace
@@ -69,6 +101,7 @@ int main() {
             require(ready.get(), "worker EventLoop state differs between translation units");
         }
         require(peerCurrentLoop() == &base, "worker changed the control thread EventLoop");
+        checkHttpServer(base);
         std::cout << "installed netlib: C++17, multi-TU, Buffer, HTTP and worker task passed\n";
         return 0;
     } catch (const std::exception& error) {

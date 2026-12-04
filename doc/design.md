@@ -196,3 +196,13 @@
 - 响应头与请求头共用字段名校验、OWS 裁剪和控制字节检查。`setHeader()` 大小写无关地替换所有同名条目，`addHeader()` 按添加顺序保留同名条目，例如多行 `Set-Cookie`。`getHeader()` 返回第一条，`getHeaders()` 返回全部，`removeHeader()` 删除全部并返回条数。`Connection`、`Content-Length` 和 `Transfer-Encoding` 由序列化规则管理，手动设置或追加这些头会返回 `false`。
 - `appendToBuffer()` 要求非空 `Buffer` 及 `100..599` 的状态码，检查在 NDEBUG 下也生效。输出追加到现有数据之后，包含状态行、`Connection`、按需生成的 `Content-Length`、用户头和空行。消息体接口按字节存储，保留内嵌 `\0`。
 - 对有正文的状态，`Content-Length` 始终取 `body().size()`，包括空正文和 `Connection: close`。`headOnly` 为 `true` 时保留正常响应的长度并省略正文。`1xx`、`204` 和 `304` 均省略自动长度和正文，仍输出用户头。定界规则见 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)。
+
+### HttpServer
+
+`netlib::http::HttpServer` 组合 `TcpServer`。连接建立时把带配置上限的 `HttpContext` 放入连接上下文，请求解析和业务回调在各连接所属 I/O loop 执行。零工作线程时由 baseLoop 处理。业务回调接收本次请求及响应的借用引用和指针，有效期到回调返回为止。多个工作线程可同时调用同一个 handler，由应用同步其共享的可变状态。源码见 [httpServer.h](../include/netlib/http/httpServer.h)。
+
+- 构造、配置、`start()` 和析构均在 baseLoop 线程进行。路由、兜底回调与 `setContextLimits()` 复用 `TcpServer` 的配置检查，首次尝试启动或请求停机后冻结配置，后续配置和启动抛 `std::logic_error`。底层 `TcpServer` 最先析构，完成工作循环清理后再释放路由和回调。`listenAddress()` 返回实际绑定地址，支持端口 `0`。`ipPort()` 保留构造时的配置地址。
+- `addRoute(method, path, cb)` 要求有效方法、以 `/` 开头的路径和非空回调，重复注册同一方法和路径会覆盖已有回调。`get`、`post`、`head`、`put`、`del` 提供便捷注册。匹配以请求路径为准，查询串交给 handler。`HEAD` 优先使用显式路由，也可复用同路径的 `GET`，响应保留长度并省略正文。已匹配路径的未注册方法返回 `405`，`Allow` 按 GET、HEAD、POST、PUT、DELETE 排序，有 GET 即包含 HEAD。路径未匹配时调用 `setHttpCallback()` 配置的回调，缺省返回 `404`。 [RFC 9110 §15.5.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.6)
+- HTTP/1.1 初始策略为 Keep-Alive，HTTP/1.0 须显式请求 `keep-alive`。`Connection` 按逗号分词、裁剪空白并忽略大小写，出现 `close` 时初始策略为关闭。响应字段 `closeConnection()` 决定发送后是否半关闭写端。保留连接时按缓冲顺序继续解析，半关闭时丢弃未处理和随后到达的请求字节。 [RFC 9112 §9.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)
+- 语法或解析上限错误返回 `400` 并半关闭写端。业务回调抛异常时记录错误并返回空 `500`，强制设置关闭标记。回调漏设状态码或设置了 `100..599` 之外的状态码时，记录错误并返回空 `500`，保留回调结束时的关闭标记。
+- `setThreadNum()`、`setThreadInitCallback()`、`setWriteDrainTimeout()` 与两种 `stop()` 转发到 `TcpServer`。停机请求可跨线程发起，完成回调在 baseLoop 执行。带时限的停机回收仍未关闭的连接，负数时限抛 `std::invalid_argument`。

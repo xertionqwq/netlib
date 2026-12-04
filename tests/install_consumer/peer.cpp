@@ -3,6 +3,7 @@
 #include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
 #include <netlib/http/httpResponse.h>
+#include <netlib/http/httpServer.h>
 
 #include <string>
 
@@ -35,4 +36,12 @@ netlib::http::HttpResponse peerResponse() {
     response.setContentType("application/octet-stream");
     response.setBody("o\0k", 3);
     return response;
+}
+
+void configurePeerHttpServer(netlib::http::HttpServer& server) {
+    server.setThreadNum(1);
+    server.get("/installed", [](const netlib::http::HttpRequest& req, netlib::http::HttpResponse* res) {
+        res->setStatusCode(netlib::http::StatusCode::k200Ok);
+        res->setBody(req.query());
+    });
 }

@@ -33,6 +33,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 | HttpRequest | 已实现 | HTTP 请求值类型、方法与版本、头字段校验与合并、二进制消息体和对象复用 |
 | HttpContext | 最小实现 | HTTP/1.0 和 HTTP/1.1 增量请求解析、定长二进制消息体、配置上限、错误闩锁及流水线复用 |
 | HttpResponse | 已实现 | HTTP/1.1 响应值类型、多行同名头、定长二进制序列化、HEAD 和无正文状态处理 |
+| HttpServer | 最小实现 | 精确路由与兜底回调、HEAD/405、Keep-Alive 与流水线、400/500 容错、异步停机 |
 | EchoServer 示例 | 最小示例 | 持续字节回声、端口与线程配置、READY/STOPPED 通知、可配置的两段式信号停机 |
 | EchoClient 示例 | 最小示例 | 单连接终端和流式回声、单块发送背压、普通文件输入、EOF 半关闭、可选重连和两段式信号停机 |
 | PingPongClient 示例 | 最小示例 | 配套回声服务器的多线程多连接字节流乒乓客户端、半关闭整块排空、可选断线重连与吞吐汇总 |
@@ -46,7 +47,7 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 ## 下一步
 
 1. 根据实际使用评估 Reactor 的收尾需求。
-2. HTTP 层已具备请求值类型、增量解析和响应序列化，后续讨论服务端接入。
+2. HTTP 服务端已接通请求解析与响应，后续讨论 HTTP 示例和应用接入。
 3. 压测阶段结束；如需继续测服务端公网能力，改用云上同地域客户端，并按 [压测计划与结果](benchmark-plan.md) 收尾临时安全组规则。
 4. 后续再回顾协程原型，确定与网络层的整合方向。
 
@@ -69,6 +70,12 @@ muduo 整体回顾已完成，见 [学习笔记](learning-log/mymuduo.md)。文�
 暂缓事项除非用户明确要求，不主动扩展处理。
 
 ## 最近验证
+
+2026-12-04 HttpServer 回环与停机验证
+
+- `./scripts/test.sh -j 4` 全量回归 53/53 通过。HttpServer 常规和 NDEBUG 专项覆盖路由和 HEAD/405、分片与流水线、长短连接、400/500 容错、配置冻结及两工作线程的带期限停机。
+- 两个 HttpServer 专项各连续通过 5 次，NDEBUG 专项通过 Clang ASan/UBSan 验证。
+- `./scripts/test_install.sh -j 4` 通过，两种安装布局迁移后的四组 Debug/Release 独立使用方均完成跨翻译单元配置、真实回环请求与异步停机。
 
 2026-12-04 HttpResponse 序列化验证
 

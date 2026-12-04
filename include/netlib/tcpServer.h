@@ -23,6 +23,8 @@
 
 namespace netlib {
 
+namespace http { class HttpServer; }
+
 // 构造、配置、启动与析构均在 baseLoop 线程执行。
 // 通常在事件分发之外析构；停接后且无 baseLoop 连接时也可在 baseLoop 定时回调中析构。
 // 回调不得同步等待正在析构的 baseLoop，工作 loop 不得自行退出。
@@ -88,6 +90,8 @@ public:
     void stop(double maxWaitSeconds, StopCallback cb = {});
 
 private:
+    friend class http::HttpServer;
+
     void checkConfigurable() const {
         loop_->assertInLoopThread();
         if (startAttempted_ || stopRequested_.load())

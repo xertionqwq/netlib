@@ -39,6 +39,7 @@ ctest -R '^test_buffer(_ndebug)?$' --output-on-failure
 ctest -R '^test_httprequest(_ndebug)?$' --output-on-failure
 ctest -R '^test_httpcontext(_ndebug)?$' --output-on-failure
 ctest -R '^test_httpresponse(_ndebug)?$' --output-on-failure
+ctest -R '^test_httpserver(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpconnection(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
@@ -65,6 +66,8 @@ HttpRequest 的常规和 NDEBUG 专项跨翻译单元验证构造、修改与读
 HttpContext 的常规和 NDEBUG 专项跨翻译单元驱动存于 `std::any` 的解析状态。用例覆盖逐字节输入、跨分片 CRLF、请求行时间戳、定长二进制消息体、流水线请求、配置边界与复位。错误用例验证请求行和头部校验、消息定界、错误闩锁与空指针断言。见 [HttpContext 专项](../tests/http/test_httpcontext.cpp)。
 
 HttpResponse 的常规和 NDEBUG 专项跨翻译单元验证响应构造与报文序列化。用例覆盖默认与自定义状态短语、覆盖与多行同名头、自引用覆盖安全、受管与非法头拦截、二进制消息体、`HEAD` 与 `1xx`/`204`/`304` 边界，以及非法状态码和空指针断言。见 [HttpResponse 专项](../tests/http/test_httpresponse.cpp)。
+
+HttpServer 的常规和 NDEBUG 多翻译单元专项使用 `127.0.0.1:0` 绑定临时端口。用例覆盖路由、HEAD、404/405、长短连接、分片和流水线、400/500 容错，以及两工作线程的多客户端收发和带期限停机。 [HttpServer 专项](../tests/http/test_httpserver.cpp)
 
 ## 回声示例与验证范围
 
@@ -109,7 +112,7 @@ scripts/test_install.sh --help
 
 [test_install.sh](../scripts/test_install.sh) 在 `TMPDIR`（默认 `/tmp`）创建独占临时目录，复制 [独立使用方](../tests/install_consumer/)，关闭库自身测试与示例后安装。脚本按相对路径递归比对 `include/netlib/` 下的公共头文件，并核对导出配置。随后迁移含空格的安装前缀，验证标准 `include/lib` 与自定义 `headers/lib64` 两种布局的 Debug/Release 构建运行。
 
-标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`HttpRequest`、`HttpContext` 分片解析、`HttpResponse` 序列化和真实工作线程任务。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
+标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`HttpRequest`、`HttpContext` 分片解析、`HttpResponse` 序列化和真实工作线程任务。`HttpServer` 消费验证跨翻译单元配置路由，在回环地址验证请求、响应和异步停机，因此运行安装脚本也需要本地 TCP 监听和连接权限。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
 
 每项使用方测试默认超时 10 秒，可用 `--timeout N` 修改；并行数规则与日常脚本一致。安装与接入命令见 [install.md](install.md)。
 
