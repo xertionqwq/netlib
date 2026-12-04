@@ -37,6 +37,7 @@ ctest -R '^test_timer(queue)?(_ndebug)?$' --output-on-failure
 ctest -R '^test_net$' --output-on-failure
 ctest -R '^test_buffer(_ndebug)?$' --output-on-failure
 ctest -R '^test_httprequest(_ndebug)?$' --output-on-failure
+ctest -R '^test_httpcontext(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpconnection(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpclient(_ndebug)?$' --output-on-failure
 ctest -R '^test_tcpserver(_ndebug)?$' --output-on-failure
@@ -59,6 +60,8 @@ Socket 专项使用真实回环 TCP 连接验证两端地址、自连接检测�
 TcpClient 专项通过真实回环验证与 TcpServer 的二进制收发、跨线程发送、半关闭后读取回包及默认输入消费。重连用例覆盖晚启动服务端、被动断线、手动重拨、旧连接尚在半关闭时重拨及停止重连。其余用例以停止读取的 TCP 对端验证排空超时，用注册故障验证建立回滚，并覆盖在途拨号、退避和已连接时同步析构以及错误线程断言。专项包含常规和 NDEBUG 多翻译单元测试。见 [TcpClient 专项](../tests/test_tcpclient.cpp)。
 
 HttpRequest 的常规和 NDEBUG 专项跨翻译单元验证构造、修改与读取。用例覆盖方法与版本映射、路径和查询串、二进制消息体、时间戳、头字段合法性与同名拼接，以及拷贝、移动、交换和复用。指针范围错误在子进程中验证 `SIGABRT`。见 [HttpRequest 专项](../tests/http/test_httprequest.cpp)。
+
+HttpContext 的常规和 NDEBUG 专项跨翻译单元驱动存于 `std::any` 的解析状态。用例覆盖逐字节输入、跨分片 CRLF、请求行时间戳、定长二进制消息体、流水线请求、配置边界与复位。错误用例验证请求行和头部校验、消息定界、错误闩锁与空指针断言。见 [HttpContext 专项](../tests/http/test_httpcontext.cpp)。
 
 ## 回声示例与验证范围
 
@@ -103,7 +106,7 @@ scripts/test_install.sh --help
 
 [test_install.sh](../scripts/test_install.sh) 在 `TMPDIR`（默认 `/tmp`）创建独占临时目录，复制 [独立使用方](../tests/install_consumer/)，关闭库自身测试与示例后安装。脚本按相对路径递归比对 `include/netlib/` 下的公共头文件，并核对导出配置。随后迁移含空格的安装前缀，验证标准 `include/lib` 与自定义 `headers/lib64` 两种布局的 Debug/Release 构建运行。
 
-标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`<netlib/http/httpRequest.h>` 与真实工作线程任务。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
+标准布局用 `CMAKE_PREFIX_PATH`、自定义布局用 `netlib_DIR` 查找包。使用方仅链接 `netlib::netlib`，通过两个翻译单元验证 C++17 和线程依赖传递、共享 EventLoop 状态、二进制 Buffer、`HttpRequest`、`HttpContext` 分片解析和真实工作线程任务。关键检查在 NDEBUG 下有效。这些独立测试不增加主项目 CTest 数量，Release 结果仅覆盖其所用接口。
 
 每项使用方测试默认超时 10 秒，可用 `--timeout N` 修改；并行数规则与日常脚本一致。安装与接入命令见 [install.md](install.md)。
 

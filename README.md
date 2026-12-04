@@ -13,7 +13,7 @@ netlib 是一个面向 Linux 的 C++17 header-only 网络库，通过对照 mudu
 - **TCP 客户端**：`TcpClient` 通过 `Connector` 非阻塞拨号并接管连接，支持跨线程连接控制、半关闭及可选的断线重连。可通过 `connection()` 取得当前连接并收发数据。
 - **排空写停滞超时**：`TcpServer` 和 `TcpClient` 可通过 `setWriteDrainTimeout(seconds)` 为新连接配置，`TcpConnection` 也可单独配置。默认 `0.0` 表示禁用。关闭期间有积压且持续无写进展时，超时触发强制关闭。接口约定见 [设计文档](doc/design.md)。
 - **异步停机**：`TcpServer::stop(cb)` 停接后等待存量连接关闭，默认执行 `shutdown()` 排空输出，也可预先设置 `setConnectionStopCallback()` 由协议收尾。`stop(seconds, cb)` 支持设置总等待期限，`0.0` 直接强关。连接移表归零后在 baseLoop 执行 `cb`。
-- `netlib::http::HttpRequest` 保存 HTTP 方法、版本、路径、查询串、头字段及二进制消息体，供后续请求解析使用。详见 [HttpRequest 约定](doc/design.md#httprequest)。
+- **HTTP 协议组件**：`netlib::http::HttpContext` 从 `Buffer` 增量解析 HTTP/1.0 和 HTTP/1.1 请求并写入 `HttpRequest`（支持定长二进制消息体和流水线边界保留）。详见 [HTTP 实现约定](doc/design.md#http)。
 - **基础设施**：同步流式日志、日志级别过滤、时间戳与项目断言；CMake target 传递 C++17 和线程依赖。
 
 公共头文件位于 [include/netlib/](include/netlib/)，正式示例位于 [examples/](examples/)，测试位于 [tests/](tests/)。线程归属、回调和对象生命周期约定见 [设计文档](doc/design.md)。
@@ -53,6 +53,7 @@ netlib/
 │   ├── fiber.h                   # 协程学习原型
 │   ├── scheduler.h               # 协程调度学习原型
 │   └── http/
+│       ├── httpContext.h         # HTTP 请求增量解析状态机
 │       └── httpRequest.h         # HTTP 请求值类型与头字段处理
 ├── examples/
 │   ├── echo_server.cpp           # 回声服务器入口

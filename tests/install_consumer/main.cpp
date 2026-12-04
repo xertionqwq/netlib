@@ -1,5 +1,6 @@
 #include <netlib/tcpServer.h>
 #include <netlib/eventloopthread.h>
+#include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
 
 #include <chrono>
@@ -13,6 +14,7 @@ static_assert(__cplusplus >= 201703L, "netlib must propagate C++17");
 netlib::EventLoop* peerCurrentLoop();
 std::string peerBuffer();
 netlib::http::HttpRequest peerRequest();
+bool parsePeerHttpStart(netlib::http::HttpContext& context, netlib::Buffer& input);
 
 namespace {
 
@@ -33,6 +35,16 @@ int main() {
         require(request.method() == netlib::http::Method::kGet && request.path() == "/health" &&
                 request.getHeader("hOsT") == "localhost", "installed HttpRequest fields changed");
 
+        netlib::http::HttpContext context;
+        netlib::Buffer input;
+        require(parsePeerHttpStart(context, input) && !context.gotAll() && context.request().body() == "a",
+                "installed HttpContext did not keep a partial request");
+        input.append("\0b", 2);
+        require(context.parseRequest(&input, netlib::Timestamp(2)) && context.gotAll() && input.readableBytes() == 0 &&
+                context.request().path() == "/echo" && context.request().query() == "q=x" &&
+                context.request().body() == std::string("a\0b", 3) &&
+                context.request().receiveTime() == netlib::Timestamp(1), "installed HttpContext lost request data");
+
         std::promise<bool> completed;
         auto ready = completed.get_future();
         {
@@ -47,7 +59,7 @@ int main() {
             require(ready.get(), "worker EventLoop state differs between translation units");
         }
         require(peerCurrentLoop() == &base, "worker changed the control thread EventLoop");
-        std::cout << "installed netlib: C++17, multi-TU, Buffer, HttpRequest and worker task passed\n";
+        std::cout << "installed netlib: C++17, multi-TU, Buffer, HTTP and worker task passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "installed netlib: " << error.what() << '\n';

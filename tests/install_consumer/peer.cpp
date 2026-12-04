@@ -1,5 +1,6 @@
 #include <netlib/tcpServer.h>
 #include <netlib/eventloopthread.h>
+#include <netlib/http/httpContext.h>
 #include <netlib/http/httpRequest.h>
 
 #include <string>
@@ -20,4 +21,9 @@ netlib::http::HttpRequest peerRequest() {
     request.setPath("/health");
     request.addHeader("Host", "localhost");
     return request;
+}
+
+bool parsePeerHttpStart(netlib::http::HttpContext& context, netlib::Buffer& input) {
+    input.append("POST /echo?q=x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\na");
+    return context.parseRequest(&input, netlib::Timestamp(1));
 }

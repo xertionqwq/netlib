@@ -174,6 +174,16 @@
 `netlib::http::HttpRequest` 是拥有自身数据的值类型，支持拷贝和移动。跨线程共享同一对象时由调用方同步。`swap()` 交换所有字段，`reset()` 恢复默认值，供 Keep-Alive 连接解析下一条请求时复用。源码见 [httpRequest.h](../include/netlib/http/httpRequest.h)。
 
 - `Method` 与 `Version` 可通过命名空间或 `HttpRequest` 访问。默认方法为 `kInvalid`，版本为 `kUnknown`。`setMethod()` 区分大小写，识别 GET、POST、HEAD、PUT、DELETE，设置失败时将方法恢复为 `kInvalid`。版本字符串对应 HTTP/1.0、HTTP/1.1 和 `UNKNOWN`。
-- 路径和查询串分别保存，`setQuery()` 去掉一个可选的前导 `?`，其余字节原样存储。接收时间默认无效。消息体按 `std::string`、`std::string_view` 或显式地址与长度传递时保留内嵌 `\0`，单参数 C 字符串重载以 NUL 为结束符。
+- 路径和查询串分别保存，`setQuery()` 去掉一个可选的前导 `?`，其余字节原样存储。接收时间默认无效。消息体按 `std::string`、`std::string_view` 或显式地址与长度传递时保留内嵌 `\0`，单参数 C 字符串重载以 NUL 为结束符。`appendBody()` 按收到的字节追加消息体，长度为零时允许空指针。
 - 指针区间采用 `[start, end)`，调用方须保证指针来自同一有效字符区间。`addHeader(start, colon, end)` 的分隔位置须位于区间内。`NETLIB_ASSERT` 在 NDEBUG 下也检查区间顺序，分隔位置的字符不是 `:` 时返回 `false`。
-- 字段名须为非空 HTTP token。头值裁剪首尾空格和 Tab，保留内部 Tab 与 `0x80..0xFF`，拒绝其余 ASCII 控制字节和 `0x7F`。校验失败时原字典保持不变。ASCII 大小写无关的透明比较器允许使用 `std::string_view` 直接查找，`getHeader()` 返回值副本，`hasHeader()` 区分缺失和空值。字段名保留首次插入时的拼写。同名值按添加顺序拼接，`Cookie` 使用 `; `，其余字段使用 `, `。后续解析层负责请求定界及各字段的语义与重复限制。字段语法与普通字段合并规则见 [RFC 9110 §5](https://www.rfc-editor.org/rfc/rfc9110.html#section-5)。
+- 字段名须为非空 HTTP token。头值裁剪首尾空格和 Tab，保留内部 Tab 与 `0x80..0xFF`，拒绝其余 ASCII 控制字节和 `0x7F`。校验失败时原字典保持不变。ASCII 大小写无关的透明比较器允许使用 `std::string_view` 直接查找，`getHeader()` 返回值副本，`hasHeader()` 区分缺失和空值。字段名保留首次插入时的拼写。同名值按添加顺序拼接，`Cookie` 使用 `; `，其余字段使用 `, `。`HttpContext` 负责请求定界及字段的语义与重复限制。字段语法与普通字段合并规则见 [RFC 9110 §5](https://www.rfc-editor.org/rfc/rfc9110.html#section-5)。
+
+### HttpContext
+
+`netlib::http::HttpContext` 持有一条请求的解析状态，可拷贝并存入 `TcpConnection` 的 `std::any`。调用方在所属 I/O loop 中传入连接的输入 `Buffer` 和消息回调时间戳。未收齐的行保留在同一个缓冲区，解析期间由 `HttpContext` 决定消费位置。完成后可用 `request()` 读取或修改结果。源码见 [httpContext.h](../include/netlib/http/httpContext.h)。
+
+- `parseRequest(buf, receiveTime)` 依次推进请求行、头部、定长消息体和完成状态。返回 `true` 表示输入有效，`gotAll()` 表示当前请求已完整解析。请求时间戳取自请求行完成的那次调用。语法或限制违规返回 `false`，错误状态保留至 `reset()`。调用方应结束出错的请求流。
+- 请求行以单个 ASCII 空格分隔方法、以 `/` 开头的目标和 HTTP/1.0 或 HTTP/1.1 版本。目标按第一个 `?` 分出路径和查询串。HTTP/1.1 要求恰好一个非空 `Host`，HTTP/1.0 允许省略，两种版本均拒绝重复 `Host`。
+- `Transfer-Encoding` 当前一律拒绝。缺少 `Content-Length` 时消息体长度为零。存在时须是可表示为 `std::size_t` 的纯十进制数字，借此拒绝合并后的重复值。消息体按实际到达的字节追加，声明长度只用于校验和计算剩余字节。
+- `HttpContext::Limits` 默认限制单行 8192 字节（不含 CRLF）、头部 128 个非空行、消息体 64 MiB。行完整时核对 CRLF 前的字节数，未见 CRLF 时为可能待配对的 CR 保留一个额外字节。`maxBodySize` 为零时只接受空消息体。
+- 每次解析只消费一条请求，流水线中的后续字节留在 `Buffer`。处理当前请求后调用 `reset()` 清空请求、计数及错误状态，保留配置上限，再用同一个 `Buffer` 解析下一条。

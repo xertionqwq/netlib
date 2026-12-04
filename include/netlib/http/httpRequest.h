@@ -73,6 +73,8 @@ public:
     void setBody(const char* data, std::size_t len);
     void setBody(const char* body);
     void setBody(std::string_view body) { body_.assign(body); }
+    void appendBody(const char* data, std::size_t len);
+    void appendBody(std::string_view chunk) { appendBody(chunk.data(), chunk.size()); }
     const std::string& body() const { return body_; }
 
     // 请求头增查系列：校验字段名与值合法性，支持大小写无关查找；同名字段自动用 ", "（Cookie 用 "; "）拼接
@@ -179,6 +181,13 @@ inline void HttpRequest::setBody(const char* data, std::size_t len) {
 inline void HttpRequest::setBody(const char* body) {
     NETLIB_ASSERT(body != nullptr);
     setBody(std::string_view(body));
+}
+
+inline void HttpRequest::appendBody(const char* data, std::size_t len) {
+    if (len == 0)
+        return;
+    NETLIB_ASSERT(data != nullptr);
+    body_.append(data, len);
 }
 
 inline bool HttpRequest::isTokenChar(unsigned char byte) {
